@@ -1,0 +1,76 @@
+name: Rust Collector
+
+# Quality gates of the Kythera V2 collector (v2/collector). Runs only when
+# the collector or this workflow changes. The toolchain version comes from
+# v2/collector/rust-toolchain.toml, so CI and local builds use the same
+# compiler, rustfmt and clippy.
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "v2/collector/**"
+      - ".github/workflows/rust-collector.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "v2/collector/**"
+      - ".github/workflows/rust-collector.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-collector-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gates:
+    name: fmt, clippy, test, deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: v2/collector
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        # Without arguments rustup installs the toolchain and the components
+        # that rust-toolchain.toml names.
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: v2/collector
+
+      - name: Install cargo-deny (pinned)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: cargo deny check
+        run: cargo deny --locked check
+
+      - name: cargo build --release
+        run: cargo build --locked --release
