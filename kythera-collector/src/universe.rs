@@ -6,6 +6,7 @@
 //! Invariants:
 //! - `plan_universe` never removes symbols when the snapshot looks broken
 //!   (fewer eligible symbols than `min_keep_ratio` of the current universe).
+//!   Symbols that `include`, `exclude` or `ascii_only` removed do not count.
 //! - A symbol is in `active` only when it is eligible and its status is
 //!   `TRADING` in the same snapshot.
 
@@ -46,18 +47,23 @@ pub fn is_eligible(cfg: &UniverseCfg, s: &SymbolInfo) -> bool {
     if !cfg.contract_types.contains(&s.contract_type) {
         return false;
     }
+    passes_name_filter(cfg, &s.symbol)
+}
+
+/// The part of the filter that reads the symbol name only: `ascii_only`,
+/// `exclude` and `include`. Only the configuration can change its result.
+fn passes_name_filter(cfg: &UniverseCfg, symbol: &String) -> bool {
     if cfg.ascii_only
-        && !s
-            .symbol
+        && !symbol
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
     {
         return false;
     }
-    if cfg.exclude.contains(&s.symbol) {
+    if cfg.exclude.contains(symbol) {
         return false;
     }
-    cfg.include.is_empty() || cfg.include.contains(&s.symbol)
+    cfg.include.is_empty() || cfg.include.contains(symbol)
 }
 
 /// Result of comparing a snapshot with the current universe.
@@ -94,12 +100,13 @@ pub fn plan_universe(
     if active.is_empty() {
         bail!("exchangeInfo snapshot holds no eligible TRADING symbol");
     }
-    // A collected symbol that is still in the snapshot but no longer
-    // matches the filter was removed by the configuration, not by a broken
-    // snapshot. Only the other symbols count for the guard.
+    // A collected symbol that is still in the snapshot but fails the name
+    // filter was removed by the configuration, not by a broken snapshot.
+    // Only the other symbols count for the guard. A changed contract type or
+    // quote asset can come from Binance, so it counts.
     let filtered_out: BTreeSet<&str> = snapshot
         .iter()
-        .filter(|s| !is_eligible(cfg, s))
+        .filter(|s| !passes_name_filter(cfg, &s.symbol))
         .map(|s| s.symbol.as_str())
         .collect();
     let guarded = prev_active
@@ -313,5 +320,28 @@ mod tests {
         let mut prev_missing = prev.clone();
         prev_missing.insert("GONEUSDT".to_owned());
         assert!(plan_universe(&narrow, &prev_missing, &fixture()).is_err());
+    }
+
+    /// Oracle: spec-anchored — AK11: a snapshot that gives half of the
+    /// collected symbols another contract type is no configuration change.
+    /// Hand-computed: 1 of 2 kept is less than 0.9.
+    #[test]
+    fn a_reclassified_snapshot_is_rejected() {
+        let cfg = UniverseCfg {
+            min_keep_ratio: 0.9,
+            ..UniverseCfg::default()
+        };
+        let prev = plan_universe(&cfg, &BTreeSet::new(), &fixture())
+            .expect("plan")
+            .universe
+            .active;
+        assert_eq!(prev.len(), 2);
+        let mut changed = fixture();
+        for s in &mut changed {
+            if s.symbol != "BTCUSDT" {
+                s.contract_type = "OTHER".to_owned();
+            }
+        }
+        assert!(plan_universe(&cfg, &prev, &changed).is_err());
     }
 }

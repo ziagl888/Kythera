@@ -663,6 +663,58 @@ async fn a_failed_universe_store_leaves_nothing_behind() {
     let stored = db
         .store_universe(&[info], &[true], &[symbol.to_owned()], &[])
         .await;
-    assert!(stored.is_err(), "the event insert must fail");
+    let error = stored.expect_err("the event insert must fail");
+    let code = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+        .and_then(tokio_postgres::Error::code);
+    assert_eq!(
+        code,
+        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+        "{error:#}"
+    );
     assert_eq!(count(&db, "symbols", symbol).await, 0, "no partial state");
+}
+
+/// Oracle: spec-anchored — AK59: the one statement stores the symbol and its
+/// event, and the mark takes the symbol out again with a second event.
+#[tokio::test]
+async fn a_universe_store_writes_the_symbol_and_its_events() {
+    let Some(db) = test_db(&DbCfg::default()).await else {
+        return;
+    };
+    let symbol = "IT_EVSTORE_1";
+    let client = db.client().await.expect("client");
+    for table in ["symbols", "symbol_events"] {
+        client
+            .execute(
+                &format!("DELETE FROM v2raw.{table} WHERE symbol = $1"),
+                &[&symbol],
+            )
+            .await
+            .expect("clean up");
+    }
+    let info = SymbolInfo {
+        symbol: symbol.to_owned(),
+        pair: symbol.to_owned(),
+        contract_type: "PERPETUAL".to_owned(),
+        status: "TRADING".to_owned(),
+        base_asset: "IT".to_owned(),
+        quote_asset: "USDT".to_owned(),
+        margin_asset: "USDT".to_owned(),
+        underlying_type: "COIN".to_owned(),
+        onboard_date: T0,
+        delivery_date: 0,
+    };
+    let listed = [symbol.to_owned()];
+    db.store_universe(std::slice::from_ref(&info), &[true], &listed, &[])
+        .await
+        .expect("store the listing");
+    assert_eq!(count(&db, "symbols", symbol).await, 1);
+    assert_eq!(count(&db, "symbol_events", symbol).await, 1);
+    db.store_universe(&[info], &[false], &[], &listed)
+        .await
+        .expect("store the delisting");
+    assert_eq!(count(&db, "symbols", symbol).await, 1, "no row is deleted");
+    assert_eq!(count(&db, "symbol_events", symbol).await, 2);
 }

@@ -40,6 +40,9 @@ const EMPTY_CONFIRMATIONS: u32 = 3;
 /// A live request is due this much before the poll time, so that a pass
 /// that starts a little early on the system clock still sends it.
 const POLL_SLACK_MS: i64 = 1_000;
+/// A live request this close before a poll time counts as the request of
+/// that poll time. It must be larger than `POLL_SLACK_MS`.
+const POLL_COVERS_MS: i64 = 5_000;
 
 /// One `openInterestHist` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +142,13 @@ pub fn ms_until_next_poll(now_ms: i64, offset_ms: i64) -> i64 {
     next - now_ms
 }
 
+/// Earliest time of the next live request after an answer at `now_ms`. The
+/// result is always later than `now_ms`.
+fn next_live_due(now_ms: i64, offset_ms: i64) -> i64 {
+    let covered = now_ms + POLL_COVERS_MS;
+    covered + ms_until_next_poll(covered, offset_ms) - POLL_SLACK_MS
+}
+
 pub struct OiCollector {
     pub cfg: OiCfg,
     pub rest: Arc<RestClient>,
@@ -149,8 +159,8 @@ pub struct OiCollector {
     heads: Mutex<HashMap<String, i64>>,
     /// Earliest time of the next request per symbol (ms).
     not_before: Mutex<HashMap<String, i64>>,
-    /// Per symbol: start of the empty page and the number of empty answers.
-    empty_pages: Mutex<HashMap<String, (i64, u32)>>,
+    /// Per symbol: head at the empty page and the number of empty answers.
+    empty_pages: Mutex<HashMap<String, (Option<i64>, u32)>>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -189,12 +199,15 @@ impl OiCollector {
         locked(&self.not_before).insert(symbol.to_owned(), at_ms);
     }
 
-    /// Counts one more empty answer for the page that starts at `start_ms`.
-    fn note_empty(&self, symbol: &str, start_ms: i64) -> u32 {
+    /// Counts one more empty answer for the page after the current head. The
+    /// count is bound to the head, not to the page start: without a head, or
+    /// with a head older than the history window, the start follows the clock.
+    fn note_empty(&self, symbol: &str) -> u32 {
+        let head = self.head(symbol);
         let mut pages = locked(&self.empty_pages);
-        let entry = pages.entry(symbol.to_owned()).or_insert((start_ms, 0));
-        if entry.0 != start_ms {
-            *entry = (start_ms, 0);
+        let entry = pages.entry(symbol.to_owned()).or_insert((head, 0));
+        if entry.0 != head {
+            *entry = (head, 0);
         }
         entry.1 += 1;
         entry.1
@@ -363,8 +376,7 @@ impl OiCollector {
                 if let Some(ts) = newest {
                     self.set_head(symbol, ts);
                 }
-                let next_poll = now + ms_until_next_poll(now, self.offset_ms());
-                self.set_not_before(symbol, next_poll - POLL_SLACK_MS);
+                self.set_not_before(symbol, next_live_due(now, self.offset_ms()));
             }
             (OiPlan::Range { .. }, Some(ts)) => {
                 self.set_head(symbol, ts);
@@ -376,7 +388,7 @@ impl OiCollector {
                 },
                 None,
             ) => {
-                let answers = self.note_empty(symbol, start_ms);
+                let answers = self.note_empty(symbol);
                 let onboard = self.universe.borrow().onboard_ms.get(symbol).copied();
                 match judge_empty_page(end_ms, onboard, answers, now) {
                     EmptyPage::Skip => {
@@ -604,6 +616,41 @@ mod tests {
         let cancel = CancellationToken::new();
         assert_eq!(collector.pass(&cancel).await, Some(0));
         assert_eq!(collector.head("BTCUSDT"), Some(end_ms));
+    }
+
+    /// Oracle: spec-anchored — AK56: three empty answers skip the page,
+    /// also when the page start moved between them. Without a head the start
+    /// follows the clock; a shorter backfill depth moves it the same way
+    /// here. Hand-computed: 3 passes, the third one sets the head.
+    #[tokio::test]
+    async fn three_empty_answers_skip_a_page_whose_start_moves() {
+        let (mut collector, server, _rows, _tx) = collector_with("[]", None, btc_universe()).await;
+        let cancel = CancellationToken::new();
+        for answer in 1..=3 {
+            assert_eq!(collector.head("BTCUSDT"), None, "before answer {answer}");
+            let Some(OiPlan::Range { end_ms, .. }) = collector.plan("BTCUSDT") else {
+                panic!("expected a range plan");
+            };
+            // The wait between two answers is over.
+            locked(&collector.not_before).clear();
+            assert_eq!(collector.pass(&cancel).await, Some(0));
+            if answer == 3 {
+                assert_eq!(collector.head("BTCUSDT"), Some(end_ms));
+            }
+            collector.cfg.backfill_days -= 1;
+        }
+        assert_eq!(server.hits(), 3);
+    }
+
+    /// Oracle: spec-anchored — AK57, hand-computed with offset 15 s. An
+    /// answer shortly before a poll time covers that poll time.
+    #[test]
+    fn the_next_live_request_is_always_in_the_future() {
+        // 12:00:05 -> poll 12:00:15, due 1 s before it.
+        assert_eq!(next_live_due(T + 5_000, 15_000), T + 14_000);
+        // 12:00:14.500 and 12:00:12 -> the next poll is 12:05:15.
+        assert_eq!(next_live_due(T + 14_500, 15_000), T + 314_000);
+        assert_eq!(next_live_due(T + 12_000, 15_000), T + 314_000);
     }
 
     /// Oracle: spec-anchored — rule of `judge_empty_page`: a page of a
