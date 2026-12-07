@@ -1,148 +1,148 @@
 # Kythera V2 Collector
 
-Der Collector liest Marktdaten der Binance USDT-M Futures. Er schreibt sie in PostgreSQL oder TimescaleDB.
-Er nutzt nur öffentliche Endpunkte. Er braucht keinen API-Key.
+The collector reads market data of the Binance USDT-M futures. It writes the data to PostgreSQL or TimescaleDB.
+It uses public endpoints only. It needs no API key.
 
-Task: T-2026-KYT-9050-162. Die Akzeptanzkriterien stehen in `SPEC-T-2026-KYT-9050-162.md`.
+Task: T-2026-KYT-9050-162. The acceptance criteria are in `SPEC-T-2026-KYT-9050-162.md`.
 
-Stand 2026-12-07: Der Collector läuft noch nicht im Betrieb. Es gibt einen Live-Test von 8 Minuten gegen eine Test-Datenbank.
+Status 2026-12-07: The collector does not run in operation yet. There is one live test of 8 minutes against a test database.
 
-## Was der Collector sammelt
+## What the collector collects
 
-| Daten | Quelle bei Binance | Tabelle |
+| Data | Source at Binance | Table |
 |---|---|---|
-| Universum der Symbole | REST `exchangeInfo`, alle 60 s | `v2raw.symbols`, `v2raw.symbol_events` |
-| Kerzen 5m, 15m, 1h, 4h, 1d | WebSocket `kline`, Lücken über REST `klines` | `v2raw.candles` |
-| Open Interest im 5-Minuten-Raster | REST `openInterestHist` | `v2raw.open_interest` |
-| Abgerechnete Funding-Raten | REST `fundingRate` | `v2raw.funding_rates` |
-| Mark-Preis, Index-Preis, Funding-Schätzung | REST `premiumIndex` | `v2raw.premium_index` |
-| Liquidationen | WebSocket `!forceOrder@arr` | `v2raw.liquidations` |
-| Whale-Trades | WebSocket `aggTrade` über einer Schwelle | `v2raw.whale_trades` |
-| Ausfälle der Streams | eigener Zustand | `v2raw.stream_gaps` |
-| Zustand des Prozesses | eigene Zähler | `v2raw.collector_heartbeat` |
+| Universe of symbols | REST `exchangeInfo`, each 60 s | `v2raw.symbols`, `v2raw.symbol_events` |
+| Candles 5m, 15m, 1h, 4h, 1d | WebSocket `kline`, gaps through REST `klines` | `v2raw.candles` |
+| Open interest on the 5-minute grid | REST `openInterestHist` | `v2raw.open_interest` |
+| Settled funding rates | REST `fundingRate` | `v2raw.funding_rates` |
+| Mark price, index price, funding estimate | REST `premiumIndex` | `v2raw.premium_index` |
+| Liquidations | WebSocket `!forceOrder@arr` | `v2raw.liquidations` |
+| Whale trades | WebSocket `aggTrade` above a threshold | `v2raw.whale_trades` |
+| Outages of the streams | own state | `v2raw.stream_gaps` |
+| State of the process | own counters | `v2raw.collector_heartbeat` |
 
-## Architektur
+## Architecture
 
-Ein Prozess sammelt alle Daten. Die Laufzeit ist tokio mit zwei Worker-Threads.
-Jede Aufgabe läuft als eigener Task. Die Tasks senden ihre Zeilen in eine begrenzte Warteschlange.
-Ein Writer-Task liest die Warteschlange. Er schreibt die Zeilen in Stapeln in die Datenbank.
+One process collects all data. The runtime is tokio with two worker threads.
+Each job runs as its own task. The tasks send their rows into a bounded queue.
+One writer task reads the queue. It writes the rows to the database in batches.
 
 ```text
 exchangeInfo --> universe --+--> ws (kline, aggTrade, forceOrder) --+
-                            +--> candles (REST-Abgleich) -----------+--> Warteschlange --> db-Writer --> v2raw
+                            +--> candles (REST reconciler) ---------+--> queue --> db writer --> v2raw
                             +--> oi ---------------------------------+
                             +--> funding ----------------------------+
 ```
 
-Die Module liegen unter `kythera-collector/src/`:
+The modules are in `kythera-collector/src/`:
 
-| Modul | Aufgabe |
+| Module | Job |
 |---|---|
-| `main` | Start, Argumente, Tasks, Heartbeat, sauberer Stopp |
-| `config` | Werte mit Standard, TOML-Datei, Prüfung der Grenzen |
-| `ratelimit` | Budget im gleitenden Fenster, ohne I/O |
-| `binance/rest` | HTTP-Client, Budget vor jeder Anfrage, Pause bei 429 und 418 |
-| `binance/parse` | Parser für REST und WebSocket, Preise als exakte Dezimalzahl |
-| `universe` | Filter, Listing, Delisting, Schutz vor einem defekten Snapshot |
-| `candles` | Lücken finden, Kerzen über REST laden |
-| `oi` | Open Interest laden, 30-Tage-Fenster beachten |
-| `funding` | Abrechnungen erkennen, Intervall je Symbol messen |
-| `ws` | Verbindungen, Streams verteilen, Reconnect mit Backoff |
-| `db` | Migration, Stapel schreiben, erneut senden nach einem Fehler |
-| `stats` | Zähler für Log und Heartbeat |
+| `main` | Start, arguments, tasks, heartbeat, clean stop |
+| `config` | Values with defaults, TOML file, limit checks |
+| `ratelimit` | Budget in a sliding window, no I/O |
+| `binance/rest` | HTTP client, budget before each request, pause on 429 and 418 |
+| `binance/parse` | Parsers for REST and WebSocket, prices as exact decimals |
+| `universe` | Filter, new symbols, removed symbols, guard against a broken snapshot |
+| `candles` | Find gaps, load candles through REST |
+| `oi` | Load open interest, obey the 30-day window |
+| `funding` | Detect settlements, measure the interval of each symbol |
+| `ws` | Connections, stream allocation, reconnect with backoff |
+| `db` | Migration, batch writes, repeat after an error |
+| `stats` | Counters for the log and the heartbeat |
 
-### Regeln im Code
+### Rules in the code
 
-- Der Code hat kein `unsafe`. Das Workspace-Lint `unsafe_code = "forbid"` erzwingt das.
-- Clippy verbietet `unwrap`, `expect` und `panic` außerhalb der Tests.
-- Jede Warteschlange hat eine feste Größe. Ist sie voll, wartet der Sender.
-- Jeder Reconnect wartet zuerst. Die Wartezeit wächst von 1 s bis 60 s.
-- Jede Schreib-Anweisung ist ein Upsert oder ein `DO NOTHING`. Ein zweiter Versuch erzeugt keine doppelte Zeile.
-- Alle Zeiten sind UTC. Jede Zeitspalte hat den Typ `timestamptz`.
+- The code has no `unsafe`. The workspace lint `unsafe_code = "forbid"` enforces that.
+- Clippy forbids `unwrap`, `expect` and `panic` outside of the tests.
+- Each queue has a fixed size. The sender waits when the queue is full.
+- Each reconnect waits first. The wait time grows from 1 s to 60 s.
+- Each write statement is an upsert or a `DO NOTHING`. A second attempt makes no duplicate row.
+- All times are UTC. Each time column has the type `timestamptz`.
 
-### Kerzen ohne Lücke
+### Candles without gaps
 
-Der Collector speichert nur geschlossene Kerzen. Pro Symbol und Intervall merkt er sich die neueste Kerze ohne Lücke davor.
-Eine Kerze aus dem WebSocket kommt nur in die Datenbank, wenn sie direkt auf diese Kerze folgt.
-Alle anderen Kerzen lädt der Abgleich über REST, die älteste zuerst.
-So schließt der Collector Lücken nach dem ersten Start, nach einem Neustart und nach einem Reconnect.
+The collector stores closed candles only. For each symbol and interval it remembers the newest candle with no gap before it.
+A candle from the WebSocket goes to the database only when it directly follows that candle.
+The reconciler loads all other candles through REST, the oldest first.
+Thus the collector closes gaps after the first start, after a restart and after a reconnect.
 
-### Funding ohne festes Raster
+### `funding` without a fixed grid
 
-Der Collector nimmt keine festen Funding-Zeiten an. `premiumIndex` nennt die nächste Funding-Zeit je Symbol.
-Ist diese Zeit vorbei und nennt Binance eine neue, dann lädt der Collector die abgerechneten Raten.
-`interval_hours` ist der Abstand zur vorigen Abrechnung desselben Symbols.
-`funding_slot` ist die Funding-Zeit, gerundet auf die Minute.
+The collector assumes no fixed settlement times. `premiumIndex` gives the next settlement time of each symbol.
+When that time is in the past and Binance gives a new one, the collector loads the settled rates.
+`interval_hours` is the distance to the previous settlement of the same symbol.
+`funding_slot` is the settlement time, rounded to the minute.
 
-## Tabellen
+## Tables
 
-Die Migration `migrations/0001_init.sql` legt das Schema `v2raw` an. Der Collector führt sie beim Start aus.
-Mit TimescaleDB sind fünf Tabellen Hypertables mit Chunks von 7 Tagen. Ohne TimescaleDB bleiben es normale Tabellen.
+The migration `migrations/0001_init.sql` creates the schema `v2raw`. The collector applies it at the start.
+With TimescaleDB, five tables are hypertables with chunks of 7 days. Without TimescaleDB they stay plain tables.
 
-| Tabelle | Schlüssel | Inhalt |
+| Table | Key | Content |
 |---|---|---|
-| `symbols` | `symbol` | Stammdaten, `is_collected`, `funding_interval_hours`, `delisted_at` |
+| `symbols` | `symbol` | Master data, `is_collected`, `funding_interval_hours`, `delisted_at` |
 | `symbol_events` | `id` | `listed`, `delisted`, `funding_interval_change` |
-| `candles` (Hypertable) | `symbol, tf, open_time` | OHLC, Volumen, Quote-Volumen, Trades, Taker-Kauf-Volumen, `source` |
-| `open_interest` (Hypertable) | `symbol, ts` | `open_interest`, `oi_value_usdt` |
+| `candles` (hypertable) | `symbol, tf, open_time` | OHLC, volume, quote volume, trades, taker buy volume, `source` |
+| `open_interest` (hypertable) | `symbol, ts` | `open_interest`, `oi_value_usdt` |
 | `funding_rates` | `symbol, funding_time` | `funding_rate`, `mark_price`, `funding_slot`, `interval_hours` |
-| `premium_index` (Hypertable) | `symbol, ts` | Mark-Preis, Index-Preis, geschätzte Funding-Rate, nächste Funding-Zeit |
-| `liquidations` (Hypertable) | `symbol, trade_time, side, price, filled_qty` | Order-Daten, `value_usdt`, `is_sampled` |
-| `whale_trades` (Hypertable) | `symbol, trade_time, agg_id` | Preis, Menge, `notional_usdt`, `taker_side`, `threshold_usdt` |
-| `stream_gaps` | `id` | Art des Streams, Verbindung, Beginn und Ende des Ausfalls, Grund |
-| `collector_heartbeat` | `ts` | Zähler des Prozesses als JSON |
-| `schema_migrations` | `version` | ausgeführte Migrationen |
+| `premium_index` (hypertable) | `symbol, ts` | Mark price, index price, estimated funding rate, next funding time |
+| `liquidations` (hypertable) | `symbol, trade_time, side, price, filled_qty` | Order data, `value_usdt`, `is_sampled` |
+| `whale_trades` (hypertable) | `symbol, trade_time, agg_id` | Price, quantity, `notional_usdt`, `taker_side`, `threshold_usdt` |
+| `stream_gaps` | `id` | Kind of stream, connection, start and end of the outage, reason |
+| `collector_heartbeat` | `ts` | Counters of the process as JSON |
+| `schema_migrations` | `version` | Applied migrations |
 
-Ein delistetes Symbol behält seine Zeile und seine Daten. Der Collector löscht keine Zeile.
+A removed symbol keeps its row and its data. The collector deletes no row.
 
-## Konfiguration
+## Configuration
 
-Alle Werte haben einen Standard im Code. Eine TOML-Datei ändert einzelne Werte.
-Die Vorlage ist `collector.example.toml`. Ein unbekannter Schlüssel stoppt den Start.
+All values have a default in the code. A TOML file changes single values.
+The template is `collector.example.toml`. An unknown key stops the start.
 
-| Abschnitt | Wichtige Werte | Standard |
+| Section | Important values | Default |
 |---|---|---|
 | `[binance]` | `rest_base`, `ws_base` | `https://fapi.binance.com`, `wss://fstream.binance.com/market/stream` |
-| `[universe]` | `quote_assets`, `contract_types`, `exclude`, `include`, `min_keep_ratio` | USDT, `PERPETUAL` und `TRADIFI_PERPETUAL`, 0.5 |
-| `[candles]` | `intervals`, `backfill_days` je Intervall | 5m 3 Tage, 15m 7, 1h 30, 4h 90, 1d 365 |
-| `[open_interest]` | `backfill_days`, `overlap_points` | 30 Tage, 3 Punkte |
-| `[funding]` | `premium_poll_secs`, `premium_store_secs`, `backfill_days` | 60 s, 300 s, 30 Tage |
+| `[universe]` | `quote_assets`, `contract_types`, `exclude`, `include`, `min_keep_ratio` | USDT, `PERPETUAL` and `TRADIFI_PERPETUAL`, 0.5 |
+| `[candles]` | `intervals`, `backfill_days` per interval | 5m 3 days, 15m 7, 1h 30, 4h 90, 1d 365 |
+| `[open_interest]` | `backfill_days`, `overlap_points` | 30 days, 3 points |
+| `[funding]` | `premium_poll_secs`, `premium_store_secs`, `backfill_days` | 60 s, 300 s, 30 days |
 | `[whales]` | `default_threshold_usdt`, `[whales.thresholds]` | 100 000, BTCUSDT 1 000 000, ETHUSDT 500 000 |
 | `[websocket]` | `max_streams_per_conn`, `backoff_min_ms`, `backoff_max_ms` | 200, 1 000, 60 000 |
 | `[rest]` | `weight_per_minute`, `futures_data_per_5min`, `funding_per_5min` | 1 800, 900, 300 |
 | `[db]` | `batch_rows`, `flush_ms`, `queue_rows` | 1 000, 1 000, 50 000 |
 
-Der Collector liest drei Umgebungsvariablen:
+The collector reads three environment variables:
 
-| Variable | Bedeutung |
+| Variable | Meaning |
 |---|---|
-| `DATABASE_URL` | Verbindung zu PostgreSQL. Pflicht. Der Collector schreibt sie nie ins Log. |
-| `COLLECTOR_CONFIG` | Pfad der TOML-Datei. Freiwillig. |
-| `COLLECTOR_LOG` | Log-Filter, zum Beispiel `info` oder `debug`. Freiwillig. |
+| `DATABASE_URL` | Connection to PostgreSQL. Mandatory. The collector never writes it to the log. |
+| `COLLECTOR_CONFIG` | Path of the TOML file. Optional. |
+| `COLLECTOR_LOG` | Log filter, for example `info` or `debug`. Optional. |
 
-Die Datei mit den Umgebungsvariablen steht in `.gitignore`. Eine Vorlage mit Platzhaltern liegt daneben.
-Das Repository ist öffentlich. Schreiben Sie kein Passwort in eine Datei, die Git kennt.
+The file with the environment variables is in `.gitignore`. A template with placeholders is next to it.
+The repository is public. Do not write a password into a file that Git tracks.
 
 ## Start
 
-Voraussetzung ist Rust 1.100.1. Die Datei `rust-toolchain.toml` wählt diese Version.
+Rust 1.100.1 is necessary. The file `rust-toolchain.toml` selects this version.
 
-1. Wechseln Sie in das Verzeichnis `v2/collector`.
-2. Bauen Sie das Programm: `cargo build --release`.
-3. Setzen Sie `DATABASE_URL` in der Umgebung.
-4. Prüfen Sie die Konfiguration: `target/release/kythera-collector --config collector.toml --check-config`.
-5. Starten Sie einen begrenzten Lauf: `target/release/kythera-collector --config collector.toml --run-for-secs 600`.
-6. Lesen Sie die Zeile `heartbeat` im Log. Sie erscheint jede Minute.
+1. Go to the directory `v2/collector`.
+2. Build the program: `cargo build --release`.
+3. Set `DATABASE_URL` in the environment.
+4. Do a test of the configuration: `target/release/kythera-collector --config collector.toml --check-config`.
+5. Start a limited run: `target/release/kythera-collector --config collector.toml --run-for-secs 600`.
+6. Read the line `heartbeat` in the log. It comes each minute.
 
-Ohne `--run-for-secs` läuft der Collector, bis er Strg+C empfängt. Dann schreibt er die Warteschlange leer.
+Without `--run-for-secs` the collector runs until it gets Ctrl+C. Then it writes all rows of the queue.
 
-ACHTUNG: Starten Sie den Collector nicht auf der Produktionsmaschine, bevor Michi zustimmt.
-Alle Programme einer IP-Adresse teilen ein REST-Budget bei Binance.
+CAUTION: Do not start the collector on the production machine before Michi agrees.
+All programs of one IP address share one REST budget at Binance.
 
-### Prüfungen
+### Gates
 
-Die vier Prüfungen laufen lokal. Der Workflow `.github/workflows/rust-collector.yml` führt sie auch auf GitHub aus.
-Stand 2026-12-07: Der Workflow ist noch nicht auf GitHub, siehe SPEC, "Prüfstatus CI".
+The four gates run on the local machine. The workflow `.github/workflows/rust-collector.yml` also runs them on GitHub.
+Status 2026-12-07: The workflow is not on GitHub yet, see the SPEC, "CI status".
 
 ```text
 cargo fmt --all --check
@@ -151,100 +151,99 @@ cargo test --locked
 cargo deny --locked check
 ```
 
-`deny.toml` erlaubt nur die Lizenzen MIT, Apache-2.0, BSD-3-Clause, ISC und Unicode-3.0.
-Eine zweite Version desselben Crates ist ein Fehler. Zwei Ausnahmen stehen mit Grund in der Datei.
+`deny.toml` permits only the licenses MIT, Apache-2.0, BSD-3-Clause, ISC and Unicode-3.0.
+A second version of the same crate is an error. The file gives two exceptions with their reason.
 
-## Live-Test vom 2026-12-07
+## Live test of 2026-12-07
 
-Der Test lief 8 Minuten gegen die neue Datenbank `kythera_v2_test`. Danach stoppte der Prozess von selbst.
-Die REST-Budgets waren für den Test klein: Gewicht 300 pro Minute, 150 OI-Anfragen pro 5 Minuten.
-Der Grund: Die Python-Collectors derselben Maschine belegten das Gewicht der IP-Adresse fast ganz.
+The test ran 8 minutes against the new database `kythera_v2_test`. Then the process stopped by itself.
+The REST budgets were small for the test: weight 300 per minute, 150 OI requests per 5 minutes.
+The reason: The Python collectors of the same machine used almost all the weight of the IP address.
 
-| Messwert | Ergebnis |
+| Measurement | Result |
 |---|---|
-| Symbole im Universum | 772 gesammelt, 961 im Snapshot |
-| WebSocket-Verbindungen | 25 (20 Kerzen, 4 aggTrade, 1 Liquidationen) |
-| Streams | 3 860 Kerzen-Streams, 772 aggTrade-Streams, 1 Liquidations-Stream |
-| Nachrichten | 521 912 Kerzen, 325 051 aggTrade, 173 Liquidationen |
-| Datenverkehr WebSocket | 250 MB Nutzdaten in 478 s, im Mittel 523 kB/s |
-| Arbeitsspeicher | höchstens 25,7 MB Working Set |
-| CPU | 24,5 s CPU-Zeit in 471 s, das sind 5 % eines Kerns |
-| REST | 1 774 Anfragen, 0 Fehler, 0 Antworten mit 429 |
-| Reconnects, Parser-Fehler, verlorene Zeilen | 0, 0, 0 |
+| Symbols in the universe | 772 collected, 961 in the snapshot |
+| WebSocket connections | 25 (20 candles, 4 aggTrade, 1 liquidations) |
+| Streams | 3 860 candle streams, 772 aggTrade streams, 1 liquidation stream |
+| Messages | 521 912 candles, 325 051 aggTrade, 173 liquidations |
+| WebSocket traffic | 250 MB payload in 478 s, 523 kB/s on average |
+| Memory | 25.7 MB working set at most |
+| CPU | 24.5 s CPU time in 471 s, that is 5 % of one core |
+| REST | 1 774 requests, 0 errors, 0 answers with 429 |
+| Reconnects, parser errors, lost rows | 0, 0, 0 |
 
-| Tabelle | Zeilen |
+| Table | Rows |
 |---|---|
 | `symbols` | 961 |
 | `symbol_events` | 772 |
-| `candles` | 1 750 (1 073 für 5m, 677 für 15m; 297 davon aus dem WebSocket) |
-| `open_interest` | 1 200 (300 Symbole, je 4 Punkte) |
-| `funding_rates` | 3 798 (772 Symbole, 1 Tag) |
-| `premium_index` | 1 544 (2 Schnappschüsse) |
-| `liquidations` | 172 (75 Symbole) |
-| `whale_trades` | 130 (23 Symbole) |
+| `candles` | 1 750 (1 073 for 5m, 677 for 15m; 297 of them from the WebSocket) |
+| `open_interest` | 1 200 (300 symbols, 4 points each) |
+| `funding_rates` | 3 798 (772 symbols, 1 day) |
+| `premium_index` | 1 544 (2 snapshots) |
+| `liquidations` | 172 (75 symbols) |
+| `whale_trades` | 130 (23 symbols) |
 | `stream_gaps` | 0 |
 | `collector_heartbeat` | 8 |
 
-Der Test zeigt drei Dinge über Binance:
+The test shows three facts about Binance:
 
-- Die Adresse `wss://fstream.binance.com/stream` bestätigt jedes `SUBSCRIBE`. Sie sendet aber keine Daten.
-  Nur `wss://fstream.binance.com/market/stream` sendet Kerzen, aggTrade und Liquidationen.
-- 200 Streams je Verbindung kommen vollständig an. Eine Kontrolle verglich dieselben 200 Streams auf einer Verbindung und auf vier Verbindungen mit je 50.
-  Beide Wege zeigten dieselben Streams: 180 von 200 Kerzen-Streams und 184 von 200 aggTrade-Streams in 150 s.
-  Die stillen Streams gehören zu Symbolen ohne Handel in dieser Zeit. Der Wert 200 bleibt.
-- Drei TradFi-Symbole haben zwei Abrechnungen im Abstand von einer Sekunde. `funding_slot` ist für sie nicht eindeutig.
+- The address `wss://fstream.binance.com/stream` confirms each `SUBSCRIBE`. But it sends no data.
+  Only `wss://fstream.binance.com/market/stream` sends candles, aggTrade and liquidations.
+- 200 streams per connection arrive completely. A control compared the same 200 streams on one connection and on four connections of 50.
+  Both ways showed the same streams: 180 of 200 candle streams and 184 of 200 aggTrade streams in 150 s.
+  The silent streams belong to symbols without trades in that time. The value 200 stays.
+- Three TradFi symbols have two settlements at a distance of one second. `funding_slot` is not unique for them.
 
-Der Test prüft nicht den Abgleich aller Kerzen. Das kleine Budget reichte für 1 449 von 3 860 Serien.
+The test does not cover the reconciler for all candles. The small budget was sufficient for 1 449 of 3 860 series.
 
-## Grenzen
+## Limits
 
-- **Liquidationen sind eine Stichprobe.** Binance sendet höchstens ein Ereignis pro Symbol und Sekunde. Die Spalte `is_sampled` ist immer `true`. Summen aus dieser Tabelle sind zu klein.
-- **Open Interest gibt es nur für 30 Tage.** Binance hält die Historie von `openInterestHist` 30 Tage. Ein längerer Ausfall verliert Daten für immer.
-- **Liquidationen und Whale-Trades haben keinen Nachlader.** Daten aus der Zeit eines Ausfalls fehlen. `stream_gaps` nennt jeden Ausfall mit Beginn und Ende.
-- **Das REST-Budget gilt je IP-Adresse.** Der Collector liest den Zähler von Binance aus jeder Antwort. Belegen andere Programme das Budget, dann lädt er Kerzen langsamer.
-- **Das Budget hat keine Rangfolge.** Bei knappem Budget kann das Laden alter Kerzen eine `premiumIndex`-Anfrage verzögern.
-- **Ein dauerhafter Datenbank-Fehler stoppt das Schreiben.** Der Writer sendet einen Stapel erneut, bis er Erfolg hat. Die Warteschlange füllt sich, dann warten alle Sammler.
-- **`funding_slot` ist nicht eindeutig je Symbol.** Siehe Live-Test.
-- **Der WebSocket-Verkehr ist hoch.** Binance sendet jede laufende Kerze etwa alle 250 ms. Das sind etwa 45 GB pro Tag ohne Kompression.
-- **Die Verbindung zur Datenbank ist nicht verschlüsselt** (`NoTls`). Das passt für `127.0.0.1`, nicht für ein fremdes Netz.
-- **Die Zähler `candle_series_lagging` und `oi_symbols_lagging`** zeigen den Stand zu Beginn eines Durchlaufs. Während eines langen Durchlaufs sinken sie nicht.
+- **Liquidations are a sample.** Binance sends at most one event per symbol and second. The column `is_sampled` is always `true`. Sums from this table are too small.
+- **Open interest exists for 30 days only.** Binance keeps the history of `openInterestHist` for 30 days. A longer outage loses data permanently.
+- **Liquidations and whale trades have no reload.** Data from the time of an outage is not there. `stream_gaps` gives each outage with its start and end.
+- **The REST budget applies per IP address.** The collector reads the counter of Binance from each answer. When other programs use the budget, it loads candles more slowly.
+- **The budget has no priorities.** With a small budget, the load of old candles can delay a `premiumIndex` request.
+- **A permanent database error stops all writes.** The writer sends a batch again until it succeeds. The queue fills, then all collectors wait.
+- **`funding_slot` is not unique per symbol.** See the live test.
+- **The WebSocket traffic is high.** Binance sends each open candle approximately each 250 ms. That is approximately 45 GB per day without compression.
+- **The connection to the database has no encryption** (`NoTls`). That is correct for `127.0.0.1`, not for a foreign network.
+- **The counters `candle_series_lagging` and `oi_symbols_lagging`** show the state at the start of a pass. They do not go down during a long pass.
 
-## Schattenbetrieb und Vergleich mit den Python-Collectors
+## Shadow operation and comparison with the Python collectors
 
-Die Python-Collectors schreiben in die Datenbank `kythera_collect`. Der Rust-Collector schreibt in ein eigenes Schema `v2raw`.
-Im Schattenbetrieb laufen beide gleichzeitig. Ein Vergleich über gleiche Zeiträume zeigt Abweichungen.
+The Python collectors write to the database `kythera_collect`. The Rust collector writes to its own schema `v2raw`.
+In shadow operation both run at the same time. A comparison over equal periods shows differences.
 
-| Daten | Python (`kythera_collect`) | Rust (`v2raw`) | Vergleich |
+| Data | Python (`kythera_collect`) | Rust (`v2raw`) | Comparison |
 |---|---|---|---|
-| Kerzen | `candles` (`symbol, tf, open_time`, OHLC, `volume`, `is_closed`) | `candles` | Join über `symbol, tf, open_time`. OHLC und `volume` müssen gleich sein. Python speichert `double precision`, Rust `numeric`: mit Toleranz vergleichen. |
-| Open Interest | `oi_5m` (`ts, symbol`) | `open_interest` | Join über `symbol, ts`. Fehlende Punkte je Seite zählen. |
-| Liquidationen | `liq_events` (`ts, symbol, side, price`) | `liquidations` | Join über `symbol, trade_time, side, price`. Beide Seiten sind Stichproben, kleine Unterschiede sind normal. |
-| Funding | `funding_rates` (`symbol, funding_time`) | `funding_rates` | Join über `symbol` und die Funding-Zeit, gerundet auf die Minute. |
-| Whale-Trades | JSON-Dateien `whale_trades_<Datum>.json`, Schwelle 25 000 USDT | `whale_trades`, Schwelle 100 000 USDT | Nur Trades über der höheren Schwelle vergleichen. Die Dateien zuerst in eine Tabelle laden. |
+| Candles | `candles` (`symbol, tf, open_time`, OHLC, `volume`, `is_closed`) | `candles` | Join on `symbol, tf, open_time`. OHLC and `volume` must be equal. Python stores `double precision`, Rust `numeric`: compare with a tolerance. |
+| Open interest | `oi_5m` (`ts, symbol`) | `open_interest` | Join on `symbol, ts`. Count the absent points on each side. |
+| Liquidations | `liq_events` (`ts, symbol, side, price`) | `liquidations` | Join on `symbol, trade_time, side, price`. Both sides are samples, small differences are normal. |
+| Funding | `funding_rates` (`symbol, funding_time`) | `funding_rates` | Join on `symbol` and the funding time, rounded to the minute. |
+| Whale trades | JSON files `whale_trades_<date>.json`, threshold 25 000 USDT | `whale_trades`, threshold 100 000 USDT | Compare only trades above the higher threshold. Load the files into a table first. |
 
-Vorgehen:
+Procedure:
 
-1. Legen Sie die Ziel-Datenbank für den Schattenbetrieb fest.
-2. Legen Sie fest, wie beide Programme das REST-Budget teilen. Siehe "Offene Entscheidungen".
-3. Starten Sie den Rust-Collector mit `--run-for-secs` für eine erste Stunde.
-4. Vergleichen Sie je Tabelle die Zahl der Zeilen und die Werte für denselben Zeitraum.
-5. Prüfen Sie `stream_gaps` und die Zeile `heartbeat`, bevor Sie eine Abweichung bewerten.
+1. Decide on the target database for the shadow operation.
+2. Decide how the two programs share the REST budget. See "Open decisions".
+3. Start the Rust collector with `--run-for-secs` for a first hour.
+4. Compare the number of rows and the values per table for the same period.
+5. Read `stream_gaps` and the line `heartbeat` before you assess a difference.
 
-Der Rust-Collector sammelt mehr Symbole als das alte System. Er nimmt das Universum laufend aus `exchangeInfo`.
-Ein Symbol, das nur in `v2raw` steht, ist deshalb kein Fehler.
+The Rust collector collects more symbols than the old system. It takes the universe from `exchangeInfo` continuously.
+Thus a symbol that is only in `v2raw` is not an error.
 
-## Offene Entscheidungen
+## Open decisions
 
-Michi entscheidet diese Punkte. Bis dahin gilt der genannte Standard.
+Michi decides these points. Until then the given default applies.
 
-| Thema | Standard jetzt | Alternative |
+| Topic | Default now | Alternative |
 |---|---|---|
-| Universum | USDT-Kontrakte der Typen `PERPETUAL` und `TRADIFI_PERPETUAL` | nur `PERPETUAL` (ohne Aktien und Rohstoffe) |
-| Whale-Schwelle | 100 000 USDT, BTCUSDT 1 000 000, ETHUSDT 500 000 | 25 000 USDT wie im alten System, oder eine Schwelle je Symbol aus dem Volumen |
-| TLS zur Datenbank | `NoTls` | TLS, wenn die Datenbank nicht auf `127.0.0.1` liegt |
-| REST-Budget im Schattenbetrieb | 1 800 Gewicht pro Minute | kleineres Budget, eigene IP-Adresse, oder Python-Collectors zuerst drosseln |
-| TLS-Bibliothek | `ring` (baut ohne cmake und NASM, von rustls als veraltet markiert) | `aws-lc-rs` |
-| Zertifikate | Speicher des Betriebssystems | feste Liste im Programm |
-| Kerzen-Intervalle im WebSocket | alle 5 Intervalle | nur 5m im WebSocket, den Rest über REST: weniger Datenverkehr |
-| Ziel-Datenbank | offen | Schema `v2raw` in `cryptodata` oder eine eigene Datenbank |
-| Sprache dieser Doku | Deutsch (Vorgabe der Task) | Englisch (Regel 10 in `CLAUDE.md` des Repositories) |
+| Universe | USDT contracts of the types `PERPETUAL` and `TRADIFI_PERPETUAL` | `PERPETUAL` only (no stocks and commodities) |
+| Whale threshold | 100 000 USDT, BTCUSDT 1 000 000, ETHUSDT 500 000 | 25 000 USDT as in the old system, or a threshold per symbol from the volume |
+| TLS to the database | `NoTls` | TLS, when the database is not on `127.0.0.1` |
+| REST budget in shadow operation | 1 800 weight per minute | a smaller budget, an own IP address, or throttle the Python collectors first |
+| TLS library | `ring` (builds without cmake and NASM, marked deprecated by rustls) | `aws-lc-rs` |
+| Certificates | Store of the operating system | fixed list in the program |
+| Candle intervals in the WebSocket | all 5 intervals | only 5m in the WebSocket, the rest through REST: less traffic |
+| Target database | open | schema `v2raw` in `cryptodata` or an own database |
