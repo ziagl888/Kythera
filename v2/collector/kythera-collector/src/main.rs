@@ -45,7 +45,7 @@ OPTIONS:
     --config <FILE>       TOML configuration (default: $COLLECTOR_CONFIG or built-in defaults)
     --check-config        Load and validate the configuration, then exit
     --migrate-only        Apply the database migrations, then exit
-    --run-for-secs <N>    Stop cleanly after N seconds (smoke test)
+    --run-for-secs <N>    Stop cleanly N seconds after the process start (smoke test)
     -h, --help            Show this text
 
 ENVIRONMENT:
@@ -136,6 +136,7 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn run(args: Args) -> Result<()> {
+    let process_start = tokio::time::Instant::now();
     let config_path = args
         .config
         .or_else(|| std::env::var_os("COLLECTOR_CONFIG").map(PathBuf::from));
@@ -325,7 +326,11 @@ async fn run(args: Args) -> Result<()> {
     drop(rows_tx);
     drop(universe_rx);
 
-    let run_for = args.run_for_secs.map(Duration::from_secs);
+    // The limit counts from the process start, so a slow start (for example
+    // a rate limit pause) does not extend the run.
+    let run_for = args
+        .run_for_secs
+        .map(|secs| Duration::from_secs(secs).saturating_sub(process_start.elapsed()));
     let outcome = tokio::select! {
         res = tokio::signal::ctrl_c() => {
             match res {

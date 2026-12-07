@@ -117,12 +117,20 @@ impl RestClient {
             let failure = match self.http.get(&url).query(query).send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    if let Some(used) = header_u64(&resp, "x-mbx-used-weight-1m") {
+                    let retry_after = header_u64(&resp, "retry-after");
+                    let verdict = classify(status.as_u16(), retry_after);
+                    // The counter of the server is for the IP address, so it
+                    // also holds the weight of other programs on this host.
+                    // On 429/418 it is not taken over: Retry-After ends when
+                    // the server window restarts, and the stale value would
+                    // hold the local budget closed for one more window.
+                    if !matches!(verdict, Verdict::RateLimited(_))
+                        && let Some(used) = header_u64(&resp, "x-mbx-used-weight-1m")
+                    {
                         self.weight
                             .observe_used(u32::try_from(used).unwrap_or(u32::MAX));
                     }
-                    let retry_after = header_u64(&resp, "retry-after");
-                    match classify(status.as_u16(), retry_after) {
+                    match verdict {
                         Verdict::Ok => match resp.bytes().await {
                             Ok(body) => return Ok(body.to_vec()),
                             Err(e) => anyhow!("GET {path}: body read failed: {e}"),

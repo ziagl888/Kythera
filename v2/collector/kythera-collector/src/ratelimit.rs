@@ -218,6 +218,25 @@ mod tests {
         assert_eq!(b.try_acquire(5_000, 1), Ok(()));
     }
 
+    /// Oracle: spec-anchored — Binance Retry-After ends when the server
+    /// window restarts. Found in the live smoke test: with other programs on
+    /// the same IP address the server counter was at 2423 on each 429. Taking
+    /// that value over closed the local budget for a full window after the
+    /// pause, so the next attempt met the next 429. The REST client therefore
+    /// applies only the pause on 429 (hand-computed values).
+    #[test]
+    fn pause_alone_reopens_at_retry_after_but_a_stale_counter_does_not() {
+        let mut pause_only = WindowBudget::new(300, 60_000);
+        pause_only.block_until(30_000);
+        assert_eq!(pause_only.try_acquire(29_999, 1), Err(1));
+        assert_eq!(pause_only.try_acquire(30_000, 1), Ok(()));
+
+        let mut with_counter = WindowBudget::new(300, 60_000);
+        with_counter.observe_used(0, 2_423);
+        with_counter.block_until(30_000);
+        assert_eq!(with_counter.try_acquire(30_000, 1), Err(30_000));
+    }
+
     /// Oracle: spec-anchored — a weight above the cap must not wait forever.
     #[test]
     fn oversized_weight_is_clamped() {
