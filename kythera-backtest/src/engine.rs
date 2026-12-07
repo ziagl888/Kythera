@@ -80,6 +80,8 @@ struct Position {
     qty: f64,
     /// Last price that is booked into the equity.
     price: f64,
+    /// Open time of the fill bar. No funding and no mark before it.
+    since: i64,
 }
 
 #[derive(Default)]
@@ -132,13 +134,14 @@ impl Ledger {
     }
 }
 
-/// Open of the first bar at or after `time`, if it comes within `max_wait`.
-fn fill_price(market: &Market, id: usize, time: i64, max_wait: i64) -> Option<f64> {
+/// `(open, open time)` of the first bar at or after `time`, if it comes within
+/// `max_wait`.
+fn fill_price(market: &Market, id: usize, time: i64, max_wait: i64) -> Option<(f64, i64)> {
     let bars = &market.series(id).bars;
     let i = bars.partition_point(|b| b.open_time < time);
     bars.get(i)
         .filter(|b| b.open_time - time < max_wait && b.open > 0.0)
-        .map(|b| b.open)
+        .map(|b| (b.open, b.open_time))
 }
 
 /// Close of the last bar that closed at or before `time`.
@@ -184,7 +187,7 @@ fn hold(
             let s = market.series(id);
             let next_funding = s.funding.partition_point(|f| f.time <= from);
             match fill_price(market, id, to, cfg.max_fill_wait_ms) {
-                Some(p) => Plan {
+                Some((p, _)) => Plan {
                     id,
                     end: to,
                     exit_price: p,
@@ -232,6 +235,11 @@ fn hold(
                 if f.time > next.min(plan.end) {
                     break;
                 }
+                // A fill that came late was not there for this settlement.
+                if f.time <= pos.since {
+                    plan.next_funding += 1;
+                    continue;
+                }
                 let at = mark_price(market, plan.id, f.time).unwrap_or(pos.price);
                 let pnl = -pos.qty * at * f.rate;
                 *equity += pnl;
@@ -241,6 +249,8 @@ fn hold(
             let closes = plan.end <= next;
             let price = if closes {
                 plan.exit_price
+            } else if next <= pos.since {
+                pos.price
             } else {
                 mark_price(market, plan.id, next).unwrap_or(pos.price)
             };
@@ -297,10 +307,10 @@ fn rebalance(
         let weight = wanted.get(&id).copied().unwrap_or(0.0);
         let old = positions.get(&id).copied();
         // A held position was marked to the fill price at the end of `hold`.
-        let price = match old {
-            Some(p) => p.price,
+        let (price, since) = match old {
+            Some(p) => (p.price, p.since),
             None => match fill_price(market, id, time, cfg.max_fill_wait_ms) {
-                Some(p) => p,
+                Some(fill) => fill,
                 None => {
                     if weight != 0.0 {
                         *skipped += 1;
@@ -335,6 +345,7 @@ fn rebalance(
                 Position {
                     qty: new_qty,
                     price,
+                    since,
                 },
             );
         }
@@ -518,6 +529,20 @@ mod tests {
         // qty 5: loss 300, penalty 10 % of 200.
         near(out.final_equity, 1_000.0 - 300.0 - 20.0);
         assert_eq!(out.weeks[0].delisted_exits, 1);
+    }
+
+    #[test]
+    fn a_late_fill_pays_no_earlier_funding() {
+        // No bar from hour 1 to hour 9: the order fills at hour 10.
+        let mut s = series("A", 400, |_| 100.0);
+        s.bars.retain(|b| !(1..10).contains(&(b.open_time / STEP)));
+        s.funding = [8 * STEP, 16 * STEP]
+            .iter()
+            .map(|&time| Funding { time, rate: 0.01 })
+            .collect();
+        let m = Market::new(STEP, vec![s]);
+        let out = run(&m, &one(1.0), &[0], WEEK_MS, &config(0.0));
+        near(out.final_equity, 990.0);
     }
 
     #[test]

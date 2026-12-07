@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use kythera_history::Dataset;
 use kythera_history::report::write_gap_report;
 use kythera_history::sync::{Options, sync};
+use kythera_history::{Dataset, SYNC_STATUS};
 
 const USAGE: &str = "\
 kythera-history: public Binance USDT-M futures archive (no API key)
@@ -47,7 +47,19 @@ async fn main() -> Result<ExitCode> {
     }
     match command.as_str() {
         "sync" => {
+            // Only a sync over all symbols can state that the data is complete.
+            let full = options.symbols.is_empty();
+            let status = options.root.join(SYNC_STATUS);
+            if full {
+                let _ = std::fs::remove_file(&status);
+            }
             let s = sync(&options).await?;
+            if full && s.failed.is_empty() {
+                std::fs::write(
+                    &status,
+                    format!("{} symbols from {}\n", s.symbols, options.from_month),
+                )?;
+            }
             println!(
                 "{} symbols, {} downloaded, {} already present, {} failed",
                 s.symbols,

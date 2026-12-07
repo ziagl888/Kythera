@@ -40,9 +40,17 @@ fn rows(text: &str) -> impl Iterator<Item = &str> {
         .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// Milliseconds between 2019 and 2036.
+fn check_time(time: i64) -> Result<()> {
+    if !(1_546_300_800_000..2_082_758_400_000).contains(&time) {
+        bail!("time is not in milliseconds of 2019 to 2035: {time}");
+    }
+    Ok(())
+}
+
 /// Appends the bars of one kline file. A bar without any trade is no price and
 /// is left out; the archive has such rows after a delisting.
-fn parse_klines(text: &str, out: &mut Vec<Bar>) -> Result<()> {
+fn parse_klines(text: &str, bar_ms: i64, out: &mut Vec<Bar>) -> Result<()> {
     for line in rows(text) {
         let f: Vec<&str> = line.split(',').collect();
         if f.len() < 6 {
@@ -54,6 +62,11 @@ fn parse_klines(text: &str, out: &mut Vec<Bar>) -> Result<()> {
             close: f[4].parse()?,
             volume: f[5].parse()?,
         };
+        // A foreign time unit would drop whole months without a message.
+        check_time(bar.open_time)?;
+        if bar.open_time % bar_ms != 0 {
+            bail!("kline off the time grid: {line}");
+        }
         if bar.volume > 0.0 && bar.open > 0.0 && bar.close > 0.0 {
             out.push(bar);
         }
@@ -67,8 +80,10 @@ fn parse_funding(text: &str, out: &mut Vec<Funding>) -> Result<()> {
         if f.len() < 3 {
             bail!("short funding row: {line}");
         }
+        let time = f[0].parse()?;
+        check_time(time)?;
         out.push(Funding {
-            time: f[0].parse()?,
+            time,
             rate: f[2].parse()?,
         });
     }
@@ -82,9 +97,11 @@ pub fn read_bars(
     from: i64,
     to: i64,
 ) -> Result<Vec<Bar>> {
+    let bar_ms = dataset.bar_ms().context("funding has no bars")?;
     let mut out = Vec::new();
     for path in zip_files(root, dataset, symbol)? {
-        parse_klines(&csv_of(&path)?, &mut out).with_context(|| path.display().to_string())?;
+        parse_klines(&csv_of(&path)?, bar_ms, &mut out)
+            .with_context(|| path.display().to_string())?;
     }
     out.retain(|b| b.open_time >= from && b.open_time < to);
     out.sort_by_key(|b| b.open_time);
@@ -145,10 +162,11 @@ mod tests {
     #[test]
     fn klines_with_and_without_header_skip_untraded_bars() -> Result<()> {
         let text = "open_time,open,high,low,close,volume\n\
-                    1000,1.5,2,1,1.7,10,1999\n\
-                    2000,1.7,1.7,1.7,1.7,0,2999\n";
+                    1577836800000,1.5,2,1,1.7,10,1\n\
+                    1577837700000,1.7,1.7,1.7,1.7,0,1\n";
         let mut bars = Vec::new();
-        parse_klines(text, &mut bars)?;
+        parse_klines(text, 900_000, &mut bars)?;
+        assert!(parse_klines("1577836800000000,1,1,1,1,1\n", 900_000, &mut bars).is_err());
         assert_eq!(bars.len(), 1);
         assert_eq!(
             (bars[0].open, bars[0].close, bars[0].volume),
@@ -161,13 +179,13 @@ mod tests {
     fn funding_rows_parse() -> Result<()> {
         let mut out = Vec::new();
         parse_funding(
-            "calc_time,funding_interval_hours,last_funding_rate\n5,8,-0.0001\n",
+            "calc_time,funding_interval_hours,last_funding_rate\n1577836800005,8,-0.0001\n",
             &mut out,
         )?;
         assert_eq!(
             out,
             [Funding {
-                time: 5,
+                time: 1_577_836_800_005,
                 rate: -0.0001
             }]
         );
