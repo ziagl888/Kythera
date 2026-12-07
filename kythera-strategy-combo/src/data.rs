@@ -90,6 +90,8 @@ pub struct Table {
     pub closes: Vec<Vec<f64>>,
     /// Number of symbols that were ever loaded.
     pub members: usize,
+    /// Per symbol: name, end of the last kline and time of the last funding.
+    pub ends: Vec<(String, i64, i64)>,
 }
 
 pub fn month_start(year: i64, month0: i64) -> Result<i64> {
@@ -484,7 +486,19 @@ pub fn build(root: &Path, end: i64) -> Result<Table> {
     .collect();
     rows.sort_by_key(|r| (r.time, r.symbol));
 
+    let ends = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let s = view.symbol(i);
+            let kline = s.bars.last().map_or(0, |b| b.open_time + b_len());
+            let funding = s.funding.last().map_or(0, |f| f.time);
+            (name.clone(), kline, funding)
+        })
+        .collect();
+
     Ok(Table {
+        ends,
         rows,
         start,
         closes,

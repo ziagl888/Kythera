@@ -1,10 +1,12 @@
 //! R1 with and without the liquidity sweep filter. See
 //! `PREREGISTRATION_SWEEP.md`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use kythera_backtest::market::DAY_MS;
 use kythera_history::time_util::{date_ms, format_date};
 
 use crate::data::{self, KINDS, Row, Table, month_start};
@@ -13,6 +15,8 @@ use crate::portfolio::{self, Random, Run};
 use crate::search::{Signal, Window, rule_signals, select};
 
 const RUNS: usize = 2_000;
+/// Symbols that left the exchange before the end of the forward test.
+const DELISTED: &str = "sweep_forward_delisted.txt";
 /// Regime definition R1.
 const R1: usize = 1;
 
@@ -217,6 +221,57 @@ fn report(table: &Table, p: &Period, forward: bool) -> Result<String> {
     Ok(text)
 }
 
+/// Reasons why the data is not good enough for the one forward run.
+/// A symbol that ends early must be a known delisting, else the simulation
+/// charges a false penalty or counts missing funding as zero.
+fn gaps(ends: &[(String, i64, i64)], end: i64, delisted: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, kline, funding) in ends {
+        let early = *kline < end || *funding < end - DAY_MS;
+        if (kline - funding).abs() > DAY_MS {
+            out.push(format!(
+                "{name}: klines end {}, funding ends {}",
+                format_date(*kline),
+                format_date(*funding)
+            ));
+        } else if early && !delisted.contains(&name.as_str()) {
+            out.push(format!("{name}: data ends {}", format_date(*kline)));
+        }
+    }
+    out
+}
+
+/// Stops the forward run if a traded symbol has incomplete data.
+fn check_coverage(root: &Path, table: &Table, p: &Period) -> Result<()> {
+    let traded: BTreeSet<usize> = table
+        .rows
+        .iter()
+        .filter(|r| r.time >= p.from)
+        .map(|r| r.symbol)
+        .collect();
+    let ends: Vec<(String, i64, i64)> = table
+        .ends
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| traded.contains(i) || e.0 == "BTCUSDT")
+        .map(|(_, e)| e.clone())
+        .collect();
+    let list = std::fs::read_to_string(root.join(DELISTED)).unwrap_or_default();
+    let delisted: Vec<&str> = list.lines().map(str::trim).collect();
+    let found = gaps(&ends, p.end, &delisted);
+    if !found.is_empty() {
+        bail!(
+            "incomplete data. Sync again. Name real delistings in {DELISTED}.
+{}",
+            found.join(
+                "
+"
+            )
+        );
+    }
+    Ok(())
+}
+
 pub fn main(root: &Path, is_forward: bool) -> Result<()> {
     let stem = if is_forward {
         "sweep_forward"
@@ -233,9 +288,8 @@ pub fn main(root: &Path, is_forward: bool) -> Result<()> {
         orientation()?
     };
     let table = data::build(root, period.end)?;
-    let steps = table.closes.first().map_or(0, Vec::len);
-    if table.start + (steps as i64 - 1) * H4_MS < period.end - H4_MS {
-        bail!("the data ends before {}", format_date(period.end));
+    if is_forward {
+        check_coverage(root, &table, &period)?;
     }
     let text = report(&table, &period, is_forward)?;
     let dir = root.join("reports");
@@ -260,6 +314,19 @@ mod tests {
         assert_eq!(format_date(p.windows[2].end), "2027-07-01");
         // The last entry can run its full 60 bars.
         assert!(p.until + 60 * H4_MS <= p.end);
+    }
+
+    #[test]
+    fn missing_data_stops_the_forward_run() {
+        let end = date_ms("2027-07-01").unwrap();
+        let ends = |kline, funding| vec![("X".to_string(), kline, funding)];
+        assert!(gaps(&ends(end, end - DAY_MS / 3), end, &[]).is_empty());
+        // One file is missing: not a delisting, even if listed.
+        assert_eq!(gaps(&ends(end, end - 30 * DAY_MS), end, &["X"]).len(), 1);
+        // Both end early: only a named delisting passes.
+        let early = ends(end - 20 * DAY_MS, end - 20 * DAY_MS);
+        assert_eq!(gaps(&early, end, &[]).len(), 1);
+        assert!(gaps(&early, end, &["X"]).is_empty());
     }
 
     #[test]

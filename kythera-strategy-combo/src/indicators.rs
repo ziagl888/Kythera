@@ -519,12 +519,11 @@ mod tests {
     }
 
     #[test]
-    fn a_pivot_counts_only_after_five_later_bars() {
+    fn the_first_sweep_is_six_bars_after_the_pivot() {
         let mut b = flat(30);
         b[10].low = 95.0;
-        // Bar 15 would complete the pivot itself, so it cannot sweep it.
-        b[15].low = 94.9;
-        assert!(sweeps(&b).iter().all(|s| !s[0]));
+        b[16].low = 94.0;
+        assert!(sweeps(&b)[16][0]);
     }
 
     #[test]
