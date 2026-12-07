@@ -5,8 +5,8 @@ It uses public endpoints only. It needs no API key.
 
 Task: T-2026-KYT-9050-162. The acceptance criteria are in `SPEC-T-2026-KYT-9050-162.md`.
 
-Status 2026-12-07: The collector does not run in operation yet. There is one live test of 8 minutes against a test database.
-The code fixes the review findings of 2026-12-07. The team plans a second, longer live test.
+Status 2026-12-07: The collector does not run in operation yet. Live runs against test databases: 8 minutes, then 45 minutes and 6 minutes (see "Smoke run of 2026-12-07").
+The code fixes the HIGH and MEDIUM findings of both reviews of 2026-12-07. Shadow operation has not started.
 
 ## What the collector collects
 
