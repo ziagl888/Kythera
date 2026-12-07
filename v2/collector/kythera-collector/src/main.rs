@@ -57,6 +57,63 @@ ENVIRONMENT:
 /// Time that the tasks get for a clean stop.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The signals that stop the collector.
+///
+/// The handlers are registered in `new`, before the collector starts. From
+/// then on the operating system does not end the process on these signals.
+struct StopSignals {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    ctrl_c: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    #[cfg(windows)]
+    ctrl_close: tokio::signal::windows::CtrlClose,
+}
+
+impl StopSignals {
+    #[cfg(unix)]
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    #[cfg(windows)]
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+        Ok(Self {
+            ctrl_c: ctrl_c()?,
+            ctrl_break: ctrl_break()?,
+            ctrl_close: ctrl_close()?,
+        })
+    }
+
+    /// Waits for the first stop signal. Returns its name.
+    #[cfg(unix)]
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            // `systemctl stop` and `docker stop` send SIGTERM.
+            _ = self.terminate.recv() => "SIGTERM",
+            _ = self.interrupt.recv() => "SIGINT",
+        }
+    }
+
+    #[cfg(windows)]
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => "Ctrl+C",
+            _ = self.ctrl_break.recv() => "Ctrl+Break",
+            _ = self.ctrl_close.recv() => "console close",
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Args {
     config: Option<PathBuf>,
@@ -159,13 +216,29 @@ async fn run(args: Args) -> Result<()> {
     let provider = rustls::crypto::ring::default_provider();
     let _ = provider.install_default();
 
-    let control_db = Arc::new(Db::new(db_url.clone()));
-    let writer_db = Arc::new(Db::new(db_url));
+    // The connection has no TLS (see README, open decisions). A host that
+    // is not the local machine needs a deliberate setting.
+    let remote = db::remote_hosts(&db_url)?;
+    if !remote.is_empty() {
+        if !cfg.db.allow_plaintext_remote {
+            bail!(
+                "the database host {remote:?} is not the local machine and the connection has \
+                 no TLS; set db.allow_plaintext_remote = true to permit that"
+            );
+        }
+        tracing::warn!(hosts = ?remote, "the database connection has no TLS and leaves this machine");
+    }
+    let control_db = Arc::new(Db::new(db_url.clone(), &cfg.db));
+    let writer_db = Arc::new(Db::new(db_url, &cfg.db));
     let applied = control_db.migrate().await?;
     tracing::info!(applied, "database schema is up to date");
     if args.migrate_only {
         return Ok(());
     }
+
+    // Registered before the first task starts: a stop signal during the
+    // start must not end the process without a clean stop.
+    let mut stop = StopSignals::new().context("cannot register the stop signals")?;
 
     let started_ms = now_ms();
     let stats = Arc::new(Stats::default());
@@ -183,7 +256,7 @@ async fn run(args: Args) -> Result<()> {
     };
     let prev_active = control_db.load_active_symbols().await?;
     let active = universe_task
-        .refresh(&prev_active)
+        .refresh(&prev_active, &cancel)
         .await
         .context("first universe refresh failed")?;
     tracing::info!(symbols = active.len(), "universe loaded");
@@ -332,11 +405,8 @@ async fn run(args: Args) -> Result<()> {
         .run_for_secs
         .map(|secs| Duration::from_secs(secs).saturating_sub(process_start.elapsed()));
     let outcome = tokio::select! {
-        res = tokio::signal::ctrl_c() => {
-            match res {
-                Ok(()) => tracing::info!("stop signal received; shutdown starts"),
-                Err(e) => tracing::error!(error = %e, "cannot listen for the stop signal; shutdown starts"),
-            }
+        signal = stop.recv() => {
+            tracing::info!(signal, "stop signal received; shutdown starts");
             Ok(())
         }
         () = sleep_or_forever(run_for) => {
@@ -357,17 +427,26 @@ async fn run(args: Args) -> Result<()> {
     cancel.cancel();
     let drain = async {
         while tasks.join_next().await.is_some() {}
-        if let Err(e) = writer.await {
-            tracing::error!(error = %e, "database writer task failed");
+        match writer.await {
+            Ok(res) => res,
+            Err(e) => Err(anyhow::anyhow!("database writer task failed: {e}")),
         }
     };
-    if tokio::time::timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
-        tracing::error!("shutdown timeout: some tasks did not stop in time");
+    let written = match tokio::time::timeout(SHUTDOWN_TIMEOUT, drain).await {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!(
+            "shutdown timeout: some tasks did not stop in time; rows in the queue are lost"
+        )),
+    };
+    if let Err(e) = &written {
+        tracing::error!(error = %format!("{e:#}"), "shutdown was not clean");
     }
     write_heartbeat(&control_db, &stats, started_ms).await;
     let snapshot = stats.snapshot();
     tracing::info!(?snapshot, "collector stopped");
-    outcome
+    // The first error wins: a task that ended is the cause, lost rows are
+    // the result.
+    outcome.and(written)
 }
 
 async fn sleep_or_forever(duration: Option<Duration>) {
@@ -430,6 +509,7 @@ async fn heartbeat(
             candle_series_lagging = now.candle_keys_lagging,
             oi_symbols_lagging = now.oi_symbols_lagging,
             parse_errors = now.parse_errors,
+            ws_queue_full = now.ws_queue_full,
             db_errors = now.db_errors,
             rows_lost = now.rows_lost,
             "heartbeat"
@@ -463,6 +543,26 @@ mod tests {
         assert!(a.migrate_only);
         assert!(!a.check_config);
         assert_eq!(args(&[]).expect("args"), Args::default());
+    }
+
+    /// Oracle: spec-anchored — review finding H1 (R5): `systemctl stop` and
+    /// `docker stop` send SIGTERM (systemd.kill(5), docker stop reference).
+    /// The collector must see it as a stop signal. Without a handler the
+    /// signal ends this test process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_a_stop_signal() {
+        let mut stop = StopSignals::new().expect("register");
+        let pid = std::process::id().to_string();
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+        let signal = tokio::time::timeout(Duration::from_secs(5), stop.recv())
+            .await
+            .expect("signal must arrive");
+        assert_eq!(signal, "SIGTERM");
     }
 
     /// Oracle: spec-anchored — a wrong option stops the start; it is not ignored.

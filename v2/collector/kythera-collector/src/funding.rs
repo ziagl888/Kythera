@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::binance::parse::{parse_funding_info, parse_funding_rates, parse_premium_index};
-use crate::binance::rest::{Budget, RestClient};
+use crate::binance::rest::{Budget, Priority, RestClient, is_cancelled};
 use crate::config::FundingCfg;
 use crate::db::Db;
 use crate::model::{FundingRow, PremiumRow, Row, now_ms};
@@ -138,20 +138,21 @@ impl FundingCollector {
             let universe = self.universe.borrow().clone();
 
             if last_info.is_none_or(|t| t.elapsed().as_secs() >= self.cfg.info_refresh_secs) {
-                match self.refresh_funding_info().await {
+                match self.refresh_funding_info(&cancel).await {
                     Ok(changed) => {
                         last_info = Some(Instant::now());
                         if changed > 0 {
                             tracing::info!(changed, "funding: declared intervals updated");
                         }
                     }
+                    Err(e) if is_cancelled(&e) => return,
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "funding: fundingInfo failed")
                     }
                 }
             }
 
-            match self.poll_premium(&universe).await {
+            match self.poll_premium(&universe, &cancel).await {
                 Ok(premium) => {
                     let now = now_ms();
                     for p in &premium {
@@ -169,6 +170,7 @@ impl FundingCollector {
                         }
                     }
                 }
+                Err(e) if is_cancelled(&e) => return,
                 Err(e) => tracing::warn!(error = %format!("{e:#}"), "funding: premiumIndex failed"),
             }
 
@@ -197,6 +199,7 @@ impl FundingCollector {
                             }
                         }
                     }
+                    Err(e) if is_cancelled(&e) => return,
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "funding: fundingRate failed")
                     }
@@ -210,20 +213,37 @@ impl FundingCollector {
         }
     }
 
-    async fn refresh_funding_info(&self) -> Result<u64> {
+    async fn refresh_funding_info(&self, cancel: &CancellationToken) -> Result<u64> {
         let body = self
             .rest
-            .get("/fapi/v1/fundingInfo", &[], Budget::Funding)
+            .get(
+                "/fapi/v1/fundingInfo",
+                &[],
+                Budget::Funding,
+                Priority::Live,
+                cancel,
+            )
             .await?;
         let info = parse_funding_info(&body)?;
         self.db.store_funding_intervals(&info).await
     }
 
     /// One `premiumIndex` request for all symbols, reduced to the universe.
-    async fn poll_premium(&self, universe: &Universe) -> Result<Vec<PremiumRow>> {
+    async fn poll_premium(
+        &self,
+        universe: &Universe,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<PremiumRow>> {
         let body = self
             .rest
-            .get("/fapi/v1/premiumIndex", &[], Budget::Weight(10))
+            .get(
+                "/fapi/v1/premiumIndex",
+                &[],
+                Budget::Weight(10),
+                // The premium series has no reload: it goes first.
+                Priority::Live,
+                cancel,
+            )
             .await?;
         let mut rows = parse_premium_index(&body)?;
         rows.retain(|p| universe.active.contains(&p.symbol));
@@ -250,7 +270,13 @@ impl FundingCollector {
             ];
             let body = self
                 .rest
-                .get("/fapi/v1/fundingRate", &query, Budget::Funding)
+                .get(
+                    "/fapi/v1/fundingRate",
+                    &query,
+                    Budget::Funding,
+                    Priority::Live,
+                    cancel,
+                )
                 .await?;
             let page = parse_funding_rates(&body)?;
             let page_len = page.len();

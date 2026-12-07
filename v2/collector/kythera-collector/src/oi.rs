@@ -22,10 +22,10 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::binance::parse::parse_oi_hist;
-use crate::binance::rest::{Budget, RestClient, is_invalid_symbol};
+use crate::binance::rest::{Budget, Priority, RestClient, is_cancelled, is_invalid_symbol};
 use crate::config::{OI_HISTORY_DAYS, OiCfg};
 use crate::model::{Row, now_ms};
-use crate::stats::Stats;
+use crate::stats::{self, Stats};
 use crate::universe::Universe;
 
 pub const OI_STEP_MS: i64 = 300_000;
@@ -162,14 +162,22 @@ impl OiCollector {
                 |symbol| {
                     let this = &self;
                     let failed = &failed;
+                    let cancel = &cancel;
                     async move {
-                        if let Err(e) = this.fetch_symbol(&symbol).await {
+                        if let Err(e) = this.fetch_symbol(&symbol, cancel).await {
+                            if is_cancelled(&e) {
+                                return;
+                            }
                             failed.fetch_add(1, Ordering::Relaxed);
                             if is_invalid_symbol(&e) {
                                 tracing::debug!(symbol, "open interest: symbol unknown to the endpoint");
                             } else {
                                 tracing::warn!(symbol, error = %format!("{e:#}"), "open interest: request failed");
                             }
+                        } else if this.plan(&symbol).is_none() {
+                            // Counted at the time of the event, so the
+                            // heartbeat shows the open rest of the pass.
+                            stats::dec(&this.stats.oi_symbols_lagging);
                         }
                     }
                 },
@@ -202,11 +210,17 @@ impl OiCollector {
     }
 
     /// One request for one symbol.
-    async fn fetch_symbol(&self, symbol: &str) -> Result<()> {
+    async fn fetch_symbol(&self, symbol: &str, cancel: &CancellationToken) -> Result<()> {
         let Some(plan) = self.plan(symbol) else {
             return Ok(());
         };
         let mut query = vec![("symbol", symbol.to_owned()), ("period", "5m".to_owned())];
+        // The newest points are live data: after 30 days Binance has them
+        // no more. A page of an older range can wait.
+        let priority = match plan {
+            OiPlan::Latest { .. } => Priority::Live,
+            OiPlan::Range { .. } => Priority::Backfill,
+        };
         match plan {
             OiPlan::Latest { limit } => query.push(("limit", limit.to_string())),
             OiPlan::Range {
@@ -225,6 +239,8 @@ impl OiCollector {
                 "/futures/data/openInterestHist",
                 &query,
                 Budget::FuturesData,
+                priority,
+                cancel,
             )
             .await?;
         let points = parse_oi_hist(&body)?;

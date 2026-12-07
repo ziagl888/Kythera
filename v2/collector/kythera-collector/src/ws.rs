@@ -10,12 +10,18 @@
 //! - Control messages (SUBSCRIBE/UNSUBSCRIBE) are sent no faster than one
 //!   per `subscribe_interval_ms` on a connection (Binance limit: 10/s).
 //! - A reconnect always waits for a backoff time first.
+//! - A full row queue never stops a connection for longer than
+//!   `queue_send_timeout_ms`. After that the message is dropped and counted
+//!   (`rows_lost`, `ws_queue_full`) and the connection reconnects, so the
+//!   outage is in `stream_gaps`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -36,6 +42,8 @@ pub const LIQUIDATION_STREAM: &str = "!forceOrder@arr";
 /// A connection that lived this long resets the backoff counter.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Outage reason when the row queue stayed full.
+const QUEUE_FULL: &str = "row queue full";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamKind {
@@ -89,12 +97,23 @@ pub fn backoff_ms(attempt: u32, min_ms: u64, max_ms: u64, jitter: f64) -> u64 {
     (half + extra).max(1)
 }
 
-/// Cheap jitter source in 0.0..1.0. Quality is not important here.
-fn jitter() -> f64 {
+/// Cheap jitter source in 0.0..1.0. Quality is not important here, but two
+/// callers at the same instant must get different values: the clock of
+/// Windows has a resolution of 100 ns, so the time alone is not sufficient.
+/// A process-wide counter goes into the value (SplitMix64 finalizer).
+pub fn jitter() -> f64 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    f64::from(nanos % 1_000) / 1_000.0
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut z = nanos ^ call.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    // The upper 32 bits fit into f64 without loss.
+    let upper = u32::try_from(z >> 32).unwrap_or(u32::MAX);
+    f64::from(upper) / (f64::from(u32::MAX) + 1.0)
 }
 
 /// A change to the set of connections.
@@ -203,9 +222,24 @@ pub struct WsContext {
     pub stats: Arc<Stats>,
 }
 
+/// What happened to one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// Stored, or not for storage.
+    Done,
+    /// The writer is gone: the connection task ends.
+    QueueClosed,
+    /// The row queue stayed full: the row is dropped and counted.
+    QueueFull,
+}
+
 impl WsContext {
-    /// Handles one text message. Returns false when the row queue is closed.
-    async fn handle(&self, kind: StreamKind, text: &str) -> bool {
+    fn queue_timeout(&self) -> Duration {
+        Duration::from_millis(self.cfg.queue_send_timeout_ms)
+    }
+
+    /// Handles one text message.
+    async fn handle(&self, kind: StreamKind, text: &str) -> Handled {
         stats::add(&self.stats.ws_bytes, text.len() as u64);
         if text.len() < 256
             && let Some(reply) = parse_control_reply(text)
@@ -220,7 +254,7 @@ impl WsContext {
                     "websocket: control request rejected"
                 );
             }
-            return true;
+            return Handled::Done;
         }
         let row = match kind {
             StreamKind::Kline => {
@@ -237,12 +271,22 @@ impl WsContext {
             }
         };
         match row {
-            Ok(Some(row)) => self.rows.send(row).await.is_ok(),
-            Ok(None) => true,
+            // The wait has a limit: while it lasts the session reads no
+            // frame and sends no ping.
+            Ok(Some(row)) => match self.rows.send_timeout(row, self.queue_timeout()).await {
+                Ok(()) => Handled::Done,
+                Err(SendTimeoutError::Closed(_)) => Handled::QueueClosed,
+                Err(SendTimeoutError::Timeout(_)) => {
+                    stats::add(&self.stats.rows_lost, 1);
+                    stats::add(&self.stats.ws_queue_full, 1);
+                    Handled::QueueFull
+                }
+            },
+            Ok(None) => Handled::Done,
             Err(e) => {
                 stats::add(&self.stats.parse_errors, 1);
                 tracing::debug!(kind = kind.as_str(), error = %format!("{e:#}"), "websocket: message not parsed");
-                true
+                Handled::Done
             }
         }
     }
@@ -458,7 +502,11 @@ impl Conn {
         let mut control_tick =
             tokio::time::interval(Duration::from_millis(ctx.cfg.subscribe_interval_ms));
         control_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ping_tick = tokio::time::interval(Duration::from_secs(ctx.cfg.ping_interval_secs));
+        // The first ping goes out one interval after the connect, not at
+        // once: a fresh connection is alive, and the SUBSCRIBE request
+        // comes first.
+        let ping_every = Duration::from_secs(ctx.cfg.ping_interval_secs);
+        let mut ping_tick = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Connections do not all reach the maximum age in the same second.
         let stagger_secs = u64::from(self.id % 100) * 20;
@@ -479,7 +527,7 @@ impl Conn {
                     streams = self.streams.len(),
                     "websocket: connected and subscribed"
                 );
-                if let Some(o) = outage.take() {
+                if let Some(o) = outage.as_ref() {
                     let gap = GapRow {
                         stream_kind: self.kind.as_str(),
                         conn_id: i32::try_from(self.id).unwrap_or(i32::MAX),
@@ -487,10 +535,24 @@ impl Conn {
                         last_msg_ms: o.last_msg_ms,
                         disconnected_ms: o.disconnected_ms,
                         resumed_ms: now_ms(),
-                        reason: o.reason,
+                        reason: o.reason.clone(),
                     };
-                    if ctx.rows.send(Row::Gap(gap)).await.is_err() {
-                        break SessionEnd::Finished;
+                    match ctx
+                        .rows
+                        .send_timeout(Row::Gap(gap), ctx.queue_timeout())
+                        .await
+                    {
+                        Ok(()) => *outage = None,
+                        Err(SendTimeoutError::Closed(_)) => break SessionEnd::Finished,
+                        // The outage stays open, so its row is not lost: the
+                        // next session sends it with a later end time.
+                        Err(SendTimeoutError::Timeout(_)) => {
+                            stats::add(&ctx.stats.ws_queue_full, 1);
+                            break SessionEnd::Lost {
+                                reason: QUEUE_FULL.to_owned(),
+                                last_msg_ms,
+                            };
+                        }
                     }
                 }
             }
@@ -524,8 +586,12 @@ impl Conn {
                     Some(Ok(Message::Text(text))) => {
                         last_frame = Instant::now();
                         last_msg_ms = Some(now_ms());
-                        if !ctx.handle(self.kind, text.as_str()).await {
-                            break SessionEnd::Finished;
+                        match ctx.handle(self.kind, text.as_str()).await {
+                            Handled::Done => {}
+                            Handled::QueueClosed => break SessionEnd::Finished,
+                            Handled::QueueFull => {
+                                break SessionEnd::Lost { reason: QUEUE_FULL.to_owned(), last_msg_ms };
+                            }
                         }
                     }
                     Some(Ok(Message::Close(frame))) => {
@@ -661,6 +727,10 @@ impl WsManager {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ws_it.rs"]
+mod it;
 
 #[cfg(test)]
 mod tests {

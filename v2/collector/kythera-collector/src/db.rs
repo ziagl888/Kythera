@@ -6,15 +6,24 @@
 //! - The session time zone is UTC and every time column is `timestamptz`.
 //! - The connection URL comes from the caller (environment) and is never
 //!   logged.
+//! - Each database call has a time limit. A call without an answer drops
+//!   the connection and counts as a failed call.
+//! - The writer never sends a batch again without end: a permanent error
+//!   drops the rows of that table after a few attempts and stops the
+//!   writer. After that it writes nothing more, so no later row can hide
+//!   the hole from the next start.
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rust_decimal::Decimal;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, mpsc};
+use tokio_postgres::config::Host;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
 use tokio_util::sync::CancellationToken;
@@ -47,17 +56,150 @@ fn opt_ts(ms: i64) -> Option<OffsetDateTime> {
     if ms > 0 { ts(ms) } else { None }
 }
 
+/// Time limit of the migrations. They can create many tables at once.
+const MIGRATION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Advisory lock that serializes the migrations of two processes.
+const MIGRATION_LOCK_KEY: i64 = 0x4b59_5448_0162;
+
+/// A database call got no answer in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DbTimeout {
+    pub what: &'static str,
+    pub after: Duration,
+}
+
+impl std::fmt::Display for DbTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "database: {} got no answer in {} s",
+            self.what,
+            self.after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for DbTimeout {}
+
+/// Whether a second attempt of a failed write can work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The connection or the server has a problem that can end by itself.
+    Transient,
+    /// The server rejects the statement or the data. A repeat gives the
+    /// same answer.
+    Permanent,
+}
+
+/// Maps an SQLSTATE code to a failure kind (PostgreSQL manual, appendix A).
+/// The classes 08 (connection), 40 (transaction rollback), 53 (insufficient
+/// resources), 55 (object not in prerequisite state, for example a lock),
+/// 57 (operator intervention) and 58 (system error) can end by themselves.
+pub fn classify_sqlstate(code: &str) -> FailureKind {
+    match code.get(..2) {
+        Some("08" | "40" | "53" | "55" | "57" | "58") => FailureKind::Transient,
+        _ => FailureKind::Permanent,
+    }
+}
+
+/// Decides from the error chain if a repeat can work.
+pub fn failure_kind(err: &anyhow::Error) -> FailureKind {
+    if err.chain().any(|e| e.is::<DbTimeout>()) {
+        return FailureKind::Transient;
+    }
+    let Some(pg) = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<tokio_postgres::Error>())
+    else {
+        // Not an answer of the database (for example no connection).
+        return FailureKind::Transient;
+    };
+    if let Some(state) = pg.code() {
+        return classify_sqlstate(state.code());
+    }
+    if pg.is_closed() || err.chain().any(|e| e.is::<std::io::Error>()) {
+        return FailureKind::Transient;
+    }
+    // No SQLSTATE and no I/O problem: the client could not encode or
+    // decode a value. The same rows fail again.
+    FailureKind::Permanent
+}
+
+fn is_local_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Hosts of the connection URL that are not the local machine. The
+/// connection has no TLS, so the password and the data would cross the
+/// network in clear text. The error text never holds the URL.
+pub fn remote_hosts(url: &str) -> Result<Vec<String>> {
+    let cfg: tokio_postgres::Config = url
+        .parse()
+        .map_err(|_| anyhow!("DATABASE_URL is not a valid PostgreSQL connection string"))?;
+    let mut remote: Vec<String> = cfg
+        .get_hosts()
+        .iter()
+        .filter_map(|h| match h {
+            Host::Tcp(name) if !is_local_host(name) => Some(name.clone()),
+            // A Unix socket is local.
+            _ => None,
+        })
+        .collect();
+    remote.extend(
+        cfg.get_hostaddrs()
+            .iter()
+            .filter(|ip| !ip.is_loopback())
+            .map(ToString::to_string),
+    );
+    Ok(remote)
+}
+
 pub struct Db {
     url: String,
     client: Mutex<Option<Arc<Client>>>,
+    connect_timeout: Duration,
+    statement_timeout: Duration,
 }
 
 impl Db {
-    pub fn new(url: String) -> Self {
+    pub fn new(url: String, cfg: &DbCfg) -> Self {
         Self {
             url,
             client: Mutex::new(None),
+            connect_timeout: Duration::from_secs(cfg.connect_timeout_secs),
+            statement_timeout: Duration::from_secs(cfg.statement_timeout_secs),
         }
+    }
+
+    /// Runs one database call with a time limit. A call without an answer
+    /// drops the connection: the server can be gone without a TCP reset.
+    async fn timed_for<T>(
+        &self,
+        limit: Duration,
+        what: &'static str,
+        call: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        match tokio::time::timeout(limit, call).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context(format!("database: {what} failed"))),
+            Err(_) => {
+                self.invalidate().await;
+                Err(anyhow::Error::new(DbTimeout { what, after: limit }))
+            }
+        }
+    }
+
+    async fn timed<T>(
+        &self,
+        what: &'static str,
+        call: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        self.timed_for(self.statement_timeout, what, call).await
     }
 
     /// Returns the live connection or opens a new one.
@@ -68,19 +210,28 @@ impl Db {
         {
             return Ok(client.clone());
         }
-        let (client, connection) = tokio_postgres::connect(&self.url, NoTls)
-            .await
+        let connect = async {
+            let (client, connection) = tokio_postgres::connect(&self.url, NoTls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    tracing::warn!(error = %e, "database connection closed with an error");
+                }
+            });
+            client.batch_execute("SET TIME ZONE 'UTC'").await?;
+            Ok::<_, tokio_postgres::Error>(client)
+        };
+        // The lock is held here, so `timed_for` (which takes it on a
+        // timeout) is not used. Nothing is cached yet.
+        let client = match tokio::time::timeout(self.connect_timeout, connect).await {
             // The error text of tokio-postgres does not hold the URL.
-            .context("cannot connect to the database (check DATABASE_URL)")?;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                tracing::warn!(error = %e, "database connection closed with an error");
+            Ok(res) => res.context("cannot connect to the database (check DATABASE_URL)")?,
+            Err(_) => {
+                return Err(anyhow::Error::new(DbTimeout {
+                    what: "connect",
+                    after: self.connect_timeout,
+                }));
             }
-        });
-        client
-            .batch_execute("SET TIME ZONE 'UTC'")
-            .await
-            .context("cannot set the session time zone")?;
+        };
         let client = Arc::new(client);
         *guard = Some(client.clone());
         Ok(client)
@@ -92,21 +243,49 @@ impl Db {
     }
 
     /// Applies all migrations that are not yet recorded. Returns their count.
+    ///
+    /// An advisory lock makes two processes that start together apply the
+    /// migrations one after the other.
     pub async fn migrate(&self) -> Result<usize> {
         let client = self.client().await?;
-        client
-            .batch_execute(
+        self.timed_for(
+            MIGRATION_TIMEOUT,
+            "migration lock",
+            client.execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK_KEY]),
+        )
+        .await?;
+        let result = self.apply_migrations(&client).await;
+        // A lost connection releases the lock by itself.
+        let unlock = self
+            .timed(
+                "migration unlock",
+                client.execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK_KEY]),
+            )
+            .await;
+        if let Err(e) = unlock {
+            tracing::warn!(error = %format!("{e:#}"), "cannot release the migration lock");
+        }
+        result
+    }
+
+    async fn apply_migrations(&self, client: &Client) -> Result<usize> {
+        self.timed(
+            "create the migration table",
+            client.batch_execute(
                 "CREATE SCHEMA IF NOT EXISTS v2raw;
                  CREATE TABLE IF NOT EXISTS v2raw.schema_migrations (
                      version    integer PRIMARY KEY,
                      name       text NOT NULL,
                      applied_at timestamptz NOT NULL DEFAULT now()
                  );",
+            ),
+        )
+        .await?;
+        let rows = self
+            .timed(
+                "read the applied migrations",
+                client.query("SELECT version FROM v2raw.schema_migrations", &[]),
             )
-            .await
-            .context("cannot create the migration table")?;
-        let rows = client
-            .query("SELECT version FROM v2raw.schema_migrations", &[])
             .await?;
         let applied: BTreeSet<i32> = rows.iter().map(|r| r.get(0)).collect();
         let mut count = 0;
@@ -117,10 +296,19 @@ impl Db {
             let script = format!(
                 "BEGIN;\n{sql}\nINSERT INTO v2raw.schema_migrations (version, name) VALUES ({version}, '{name}');\nCOMMIT;"
             );
-            if let Err(e) = client.batch_execute(&script).await {
+            let applied = self
+                .timed_for(
+                    MIGRATION_TIMEOUT,
+                    "migration",
+                    client.batch_execute(&script),
+                )
+                .await;
+            if let Err(e) = applied {
                 // Leave no open transaction behind; the result is not needed.
-                let _ = client.batch_execute("ROLLBACK").await;
-                return Err(e).with_context(|| format!("migration {name} failed"));
+                let _ = self
+                    .timed("rollback", client.batch_execute("ROLLBACK"))
+                    .await;
+                return Err(e.context(format!("migration {name} failed")));
             }
             tracing::info!(migration = name, "database migration applied");
             count += 1;
@@ -131,8 +319,11 @@ impl Db {
     /// Symbols that the last run collected.
     pub async fn load_active_symbols(&self) -> Result<BTreeSet<String>> {
         let client = self.client().await?;
-        let rows = client
-            .query("SELECT symbol FROM v2raw.symbols WHERE is_collected", &[])
+        let rows = self
+            .timed(
+                "load the collected symbols",
+                client.query("SELECT symbol FROM v2raw.symbols WHERE is_collected", &[]),
+            )
             .await?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
     }
@@ -160,8 +351,9 @@ impl Db {
             snapshot.iter().map(|s| opt_ts(s.onboard_date)).collect();
         let delivery: Vec<Option<OffsetDateTime>> =
             snapshot.iter().map(|s| opt_ts(s.delivery_date)).collect();
-        client
-            .execute(
+        self.timed(
+            "store the symbol snapshot",
+            client.execute(
                 "INSERT INTO v2raw.symbols AS t (symbol, pair, contract_type, status, base_asset,
                         quote_asset, margin_asset, underlying_type, onboard_date, delivery_date,
                         is_collected)
@@ -197,30 +389,32 @@ impl Db {
                     &delivery,
                     &collected,
                 ],
-            )
-            .await
-            .context("cannot store the symbol snapshot")?;
-        client
-            .execute(
+            ),
+        )
+        .await?;
+        self.timed(
+            "mark removed symbols",
+            client.execute(
                 "UPDATE v2raw.symbols SET is_collected = false, status = 'REMOVED',
                         delisted_at = coalesce(delisted_at, now())
                  WHERE symbol <> ALL($1::text[]) AND status <> 'REMOVED'",
                 &[&symbols],
-            )
-            .await
-            .context("cannot mark removed symbols")?;
+            ),
+        )
+        .await?;
         for (event, list) in [("listed", listed), ("delisted", delisted)] {
             if list.is_empty() {
                 continue;
             }
-            client
-                .execute(
+            self.timed(
+                "store symbol events",
+                client.execute(
                     "INSERT INTO v2raw.symbol_events (symbol, event)
                      SELECT s, $2 FROM unnest($1::text[]) AS s",
                     &[&list, &event],
-                )
-                .await
-                .context("cannot store symbol events")?;
+                ),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -232,9 +426,11 @@ impl Db {
         let client = self.client().await?;
         let symbols: Vec<&str> = info.iter().map(|i| i.symbol.as_str()).collect();
         let hours: Vec<i16> = info.iter().map(|i| i.funding_interval_hours).collect();
-        let changed = client
-            .execute(
-                "WITH declared AS (
+        let changed = self
+            .timed(
+                "store funding intervals",
+                client.execute(
+                    "WITH declared AS (
                      SELECT s.symbol, s.funding_interval_hours AS old_h,
                             coalesce(i.h, 8)::smallint AS new_h
                      FROM v2raw.symbols s
@@ -249,20 +445,23 @@ impl Db {
                  INSERT INTO v2raw.symbol_events (symbol, event, old_value, new_value)
                  SELECT symbol, 'funding_interval_change', old_h::text, new_h::text
                  FROM changed WHERE old_h IS NOT NULL",
-                &[&symbols, &hours],
+                    &[&symbols, &hours],
+                ),
             )
-            .await
-            .context("cannot store funding intervals")?;
+            .await?;
         Ok(changed)
     }
 
     /// Newest stored candle per series: (symbol, tf, open time in ms).
     pub async fn load_candle_heads(&self) -> Result<Vec<(String, String, i64)>> {
         let client = self.client().await?;
-        let rows = client
-            .query(
-                "SELECT symbol, tf, max(open_time) FROM v2raw.candles GROUP BY symbol, tf",
-                &[],
+        let rows = self
+            .timed(
+                "load the candle heads",
+                client.query(
+                    "SELECT symbol, tf, max(open_time) FROM v2raw.candles GROUP BY symbol, tf",
+                    &[],
+                ),
             )
             .await?;
         Ok(rows
@@ -276,7 +475,9 @@ impl Db {
 
     async fn load_heads(&self, sql: &str) -> Result<HashMap<String, i64>> {
         let client = self.client().await?;
-        let rows = client.query(sql, &[]).await?;
+        let rows = self
+            .timed("load the series heads", client.query(sql, &[]))
+            .await?;
         Ok(rows
             .iter()
             .map(|r| {
@@ -298,8 +499,11 @@ impl Db {
 
     pub async fn last_heartbeat_ms(&self) -> Result<Option<i64>> {
         let client = self.client().await?;
-        let row = client
-            .query_one("SELECT max(ts) FROM v2raw.collector_heartbeat", &[])
+        let row = self
+            .timed(
+                "read the last heartbeat",
+                client.query_one("SELECT max(ts) FROM v2raw.collector_heartbeat", &[]),
+            )
             .await?;
         let t: Option<OffsetDateTime> = row.get(0);
         Ok(t.map(to_ms))
@@ -307,16 +511,34 @@ impl Db {
 
     pub async fn insert_heartbeat(&self, started_ms: i64, stats_json: &str) -> Result<()> {
         let client = self.client().await?;
-        client
-            .execute(
+        self.timed(
+            "store the heartbeat",
+            client.execute(
                 "INSERT INTO v2raw.collector_heartbeat (ts, started_at, stats)
                  VALUES (now(), $1, $2::text::jsonb) ON CONFLICT (ts) DO NOTHING",
                 &[&ts(started_ms), &stats_json],
-            )
-            .await
-            .context("cannot store the heartbeat")?;
+            ),
+        )
+        .await?;
         Ok(())
     }
+
+    /// A statement that runs `secs` seconds on the server. Only the tests
+    /// of the time limit use it.
+    #[cfg(test)]
+    pub async fn sleep_on_server(&self, secs: f64) -> Result<()> {
+        let client = self.client().await?;
+        self.timed("pg_sleep", client.execute("SELECT pg_sleep($1)", &[&secs]))
+            .await?;
+        Ok(())
+    }
+}
+
+/// A failed write of one table.
+#[derive(Debug)]
+struct TableError {
+    table: &'static str,
+    error: anyhow::Error,
 }
 
 /// Rows that wait for the next flush, one buffer per table.
@@ -404,44 +626,90 @@ impl Batch {
         invalid
     }
 
-    async fn write(&self, client: &Client) -> Result<()> {
-        write_candles(client, &self.candles).await?;
-        write_oi(client, &self.oi).await?;
-        write_funding(client, &self.funding).await?;
-        write_premium(client, &self.premium).await?;
-        write_liq(client, &self.liq).await?;
-        write_whales(client, &self.whales).await?;
-        write_gaps(client, &self.gaps).await?;
+    /// Writes the tables one after the other. A written table is emptied
+    /// and counted, so a second call sends only the rest. `limit` is the
+    /// time limit of one statement.
+    async fn write(
+        &mut self,
+        client: &Client,
+        limit: Duration,
+        stats: &Stats,
+    ) -> Result<(), TableError> {
+        let n = step("candles", limit, write_candles(client, &self.candles)).await?;
+        stats::add(&stats.rows_candles, n);
+        self.candles.clear();
+        let n = step("open_interest", limit, write_oi(client, &self.oi)).await?;
+        stats::add(&stats.rows_open_interest, n);
+        self.oi.clear();
+        let n = step("funding_rates", limit, write_funding(client, &self.funding)).await?;
+        stats::add(&stats.rows_funding, n);
+        self.funding.clear();
+        let n = step("premium_index", limit, write_premium(client, &self.premium)).await?;
+        stats::add(&stats.rows_premium, n);
+        self.premium.clear();
+        let n = step("liquidations", limit, write_liq(client, &self.liq)).await?;
+        stats::add(&stats.rows_liquidations, n);
+        self.liq.clear();
+        let n = step("whale_trades", limit, write_whales(client, &self.whales)).await?;
+        stats::add(&stats.rows_whales, n);
+        self.whales.clear();
+        let n = step("stream_gaps", limit, write_gaps(client, &self.gaps)).await?;
+        stats::add(&stats.rows_gaps, n);
+        self.gaps.clear();
         Ok(())
     }
 
-    fn count_into(&self, s: &Stats) {
-        stats::add(&s.rows_candles, self.candles.len() as u64);
-        stats::add(&s.rows_open_interest, self.oi.len() as u64);
-        stats::add(&s.rows_funding, self.funding.len() as u64);
-        stats::add(&s.rows_premium, self.premium.len() as u64);
-        stats::add(&s.rows_liquidations, self.liq.len() as u64);
-        stats::add(&s.rows_whales, self.whales.len() as u64);
-        stats::add(&s.rows_gaps, self.gaps.len() as u64);
+    /// Drops the rows of one table. Returns their number.
+    fn discard(&mut self, table: &str) -> usize {
+        match table {
+            "candles" => std::mem::take(&mut self.candles).len(),
+            "open_interest" => std::mem::take(&mut self.oi).len(),
+            "funding_rates" => std::mem::take(&mut self.funding).len(),
+            "premium_index" => std::mem::take(&mut self.premium).len(),
+            "liquidations" => std::mem::take(&mut self.liq).len(),
+            "whale_trades" => std::mem::take(&mut self.whales).len(),
+            "stream_gaps" => std::mem::take(&mut self.gaps).len(),
+            _ => 0,
+        }
     }
 }
 
+/// Runs the write of one table with a time limit.
+async fn step(
+    table: &'static str,
+    limit: Duration,
+    write: impl Future<Output = Result<u64>>,
+) -> Result<u64, TableError> {
+    match tokio::time::timeout(limit, write).await {
+        Ok(Ok(rows)) => Ok(rows),
+        Ok(Err(error)) => Err(TableError { table, error }),
+        Err(_) => Err(TableError {
+            table,
+            error: anyhow::Error::new(DbTimeout {
+                what: "batch insert",
+                after: limit,
+            }),
+        }),
+    }
+}
+
+/// Runs one insert statement. Returns the number of rows that the
+/// database inserted or changed.
 async fn exec(
     client: &Client,
     sql: &str,
     params: &[&(dyn ToSql + Sync)],
     table: &str,
-) -> Result<()> {
+) -> Result<u64> {
     client
         .execute(sql, params)
         .await
-        .with_context(|| format!("batch insert into {table} failed"))?;
-    Ok(())
+        .with_context(|| format!("batch insert into {table} failed"))
 }
 
-async fn write_candles(client: &Client, rows: &[CandleRow]) -> Result<()> {
+async fn write_candles(client: &Client, rows: &[CandleRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let tf: Vec<&str> = rows.iter().map(|r| r.interval.code()).collect();
@@ -502,9 +770,9 @@ async fn write_candles(client: &Client, rows: &[CandleRow]) -> Result<()> {
     .await
 }
 
-async fn write_oi(client: &Client, rows: &[OiRow]) -> Result<()> {
+async fn write_oi(client: &Client, rows: &[OiRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let time: Vec<_> = rows.iter().map(|r| ts(r.ts_ms)).collect();
@@ -525,9 +793,9 @@ async fn write_oi(client: &Client, rows: &[OiRow]) -> Result<()> {
     .await
 }
 
-async fn write_funding(client: &Client, rows: &[FundingRow]) -> Result<()> {
+async fn write_funding(client: &Client, rows: &[FundingRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let time: Vec<_> = rows.iter().map(|r| ts(r.funding_ms)).collect();
@@ -551,9 +819,9 @@ async fn write_funding(client: &Client, rows: &[FundingRow]) -> Result<()> {
     .await
 }
 
-async fn write_premium(client: &Client, rows: &[PremiumRow]) -> Result<()> {
+async fn write_premium(client: &Client, rows: &[PremiumRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let time: Vec<_> = rows.iter().map(|r| ts(r.ts_ms)).collect();
@@ -578,9 +846,9 @@ async fn write_premium(client: &Client, rows: &[PremiumRow]) -> Result<()> {
     .await
 }
 
-async fn write_liq(client: &Client, rows: &[LiqRow]) -> Result<()> {
+async fn write_liq(client: &Client, rows: &[LiqRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let trade_time: Vec<_> = rows.iter().map(|r| ts(r.trade_ms)).collect();
@@ -626,9 +894,9 @@ async fn write_liq(client: &Client, rows: &[LiqRow]) -> Result<()> {
     .await
 }
 
-async fn write_whales(client: &Client, rows: &[WhaleRow]) -> Result<()> {
+async fn write_whales(client: &Client, rows: &[WhaleRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let trade_time: Vec<_> = rows.iter().map(|r| ts(r.trade_ms)).collect();
@@ -667,9 +935,9 @@ async fn write_whales(client: &Client, rows: &[WhaleRow]) -> Result<()> {
     .await
 }
 
-async fn write_gaps(client: &Client, rows: &[GapRow]) -> Result<()> {
+async fn write_gaps(client: &Client, rows: &[GapRow]) -> Result<u64> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let kind: Vec<&str> = rows.iter().map(|r| r.stream_kind).collect();
     let conn: Vec<i32> = rows.iter().map(|r| r.conn_id).collect();
@@ -698,20 +966,43 @@ async fn write_gaps(client: &Client, rows: &[GapRow]) -> Result<()> {
 }
 
 /// Number of write attempts after the shutdown signal before rows are given up.
-const SHUTDOWN_WRITE_ATTEMPTS: u32 = 3;
+const SHUTDOWN_WRITE_ATTEMPTS: u32 = 2;
+/// Time limit of one statement after the shutdown signal. With the limit
+/// of the connect and the number of attempts the writer ends before the
+/// shutdown timeout of the process.
+const SHUTDOWN_STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Number of attempts for a table that the database rejects.
+const PERMANENT_WRITE_ATTEMPTS: u32 = 3;
+const RETRY_MIN_MS: u64 = 500;
+const RETRY_MAX_MS: u64 = 30_000;
+
+/// Result of one flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    /// All rows are in the database.
+    Written,
+    /// Rows were dropped. The writer must stop.
+    GaveUp,
+}
 
 /// Receives rows from the bounded queue and writes them in batches.
 ///
-/// The task ends when all senders are gone and the queue is empty. A failed
-/// batch is sent again until it succeeds. After the shutdown signal only a
-/// few attempts are made.
+/// The task ends with `Ok` when all senders are gone and the queue is
+/// empty. A batch that fails with a transient error is sent again until it
+/// succeeds; after the shutdown signal only a few attempts are made.
+///
+/// The task ends with an error when it had to drop rows (a permanent
+/// database error, or a database that stays away during the shutdown). It
+/// then closes the queue and counts all rows in it as lost. It does not
+/// write later rows: a later candle would become the head of its series at
+/// the next start, and the hole before it would stay for ever.
 pub async fn run_writer(
     db: Arc<Db>,
     mut rx: mpsc::Receiver<Row>,
     cfg: DbCfg,
     stats: Arc<Stats>,
     cancel: CancellationToken,
-) {
+) -> Result<()> {
     let mut batch = Batch::default();
     let mut tick = tokio::time::interval(Duration::from_millis(cfg.flush_ms));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -731,51 +1022,130 @@ pub async fn run_writer(
         };
         if !batch.is_empty() {
             let mut full = std::mem::take(&mut batch);
-            flush(&db, &mut full, &stats, &cancel).await;
+            if flush(&db, &mut full, &stats, &cancel).await == Flush::GaveUp {
+                let lost = abandon(&mut rx).await;
+                stats::add(&stats.rows_lost, lost);
+                tracing::error!(
+                    rows = lost,
+                    "database writer stops: rows were given up, the queue is dropped"
+                );
+                return Err(anyhow!(
+                    "database writer stopped after it gave up rows (see rows_lost)"
+                ));
+            }
         }
         if closed {
             tracing::info!("database writer: queue closed, all rows flushed");
-            return;
+            return Ok(());
         }
     }
 }
 
-async fn flush(db: &Db, batch: &mut Batch, stats: &Stats, cancel: &CancellationToken) {
+/// Closes the queue and drops what is in it. Returns the number of rows.
+/// The senders get an error from now on, so the collectors stop.
+async fn abandon(rx: &mut mpsc::Receiver<Row>) -> u64 {
+    rx.close();
+    let mut lost = 0u64;
+    while rx.recv().await.is_some() {
+        lost += 1;
+    }
+    lost
+}
+
+async fn flush(db: &Db, batch: &mut Batch, stats: &Stats, cancel: &CancellationToken) -> Flush {
     let invalid = batch.normalize();
     if invalid > 0 {
         stats::add(&stats.rows_lost, invalid as u64);
         tracing::warn!(rows = invalid, "rows with an invalid time dropped");
     }
+    let mut outcome = Flush::Written;
+    // Failed attempts in a row. After the shutdown signal the count starts
+    // again, so the signal always gives the same number of attempts.
     let mut attempt = 0u32;
+    let mut was_cancelled = cancel.is_cancelled();
+    // The table that the database rejected last, with its attempts.
+    let mut rejected: Option<(&'static str, u32)> = None;
     loop {
-        let result = match db.client().await {
-            Ok(client) => batch.write(&client).await,
-            Err(e) => Err(e),
+        if batch.is_empty() {
+            return outcome;
+        }
+        if cancel.is_cancelled() && !was_cancelled {
+            was_cancelled = true;
+            attempt = 0;
+        }
+        let limit = if was_cancelled {
+            db.statement_timeout.min(SHUTDOWN_STATEMENT_TIMEOUT)
+        } else {
+            db.statement_timeout
         };
-        match result {
-            Ok(()) => {
-                batch.count_into(stats);
-                return;
-            }
-            Err(e) => {
-                attempt += 1;
-                stats::add(&stats.db_errors, 1);
-                db.invalidate().await;
-                tracing::error!(attempt, rows = batch.len(), error = %format!("{e:#}"), "database write failed; the batch is sent again");
-                if cancel.is_cancelled() && attempt >= SHUTDOWN_WRITE_ATTEMPTS {
-                    stats::add(&stats.rows_lost, batch.len() as u64);
-                    tracing::error!(
-                        rows = batch.len(),
-                        "shutdown: rows given up after repeated write errors"
-                    );
-                    return;
+        let (table, error, kind) = match db.client().await {
+            Ok(client) => match batch.write(&client, limit, stats).await {
+                Ok(()) => continue,
+                Err(e) => {
+                    let kind = failure_kind(&e.error);
+                    (Some(e.table), e.error, kind)
                 }
-                let pause = Duration::from_millis(crate::ws::backoff_ms(attempt, 500, 30_000, 0.5));
-                tokio::time::sleep(pause).await;
+            },
+            // Without a connection nothing says that the rows are wrong.
+            Err(e) => (None, e, FailureKind::Transient),
+        };
+        attempt += 1;
+        stats::add(&stats.db_errors, 1);
+        if let (FailureKind::Permanent, Some(table)) = (kind, table) {
+            let tries = match rejected {
+                Some((t, n)) if t == table => n + 1,
+                _ => 1,
+            };
+            rejected = Some((table, tries));
+            if tries >= PERMANENT_WRITE_ATTEMPTS {
+                let lost = batch.discard(table);
+                stats::add(&stats.rows_lost, lost as u64);
+                tracing::error!(
+                    table,
+                    rows = lost,
+                    error = %format!("{error:#}"),
+                    "database rejects the rows of this table; they are dropped"
+                );
+                outcome = Flush::GaveUp;
+                attempt = 0;
+                continue;
+            }
+        } else {
+            // The connection can be dead without an error on the socket.
+            db.invalidate().await;
+            if was_cancelled && attempt >= SHUTDOWN_WRITE_ATTEMPTS {
+                stats::add(&stats.rows_lost, batch.len() as u64);
+                tracing::error!(
+                    rows = batch.len(),
+                    error = %format!("{error:#}"),
+                    "shutdown: rows given up after repeated write errors"
+                );
+                return Flush::GaveUp;
+            }
+        }
+        tracing::error!(attempt, table, rows = batch.len(), error = %format!("{error:#}"), "database write failed; the batch is sent again");
+        let pause = Duration::from_millis(crate::ws::backoff_ms(
+            attempt,
+            RETRY_MIN_MS,
+            RETRY_MAX_MS,
+            crate::ws::jitter(),
+        ));
+        if was_cancelled {
+            tokio::time::sleep(pause.min(Duration::from_millis(RETRY_MIN_MS))).await;
+        } else {
+            // The shutdown signal ends the wait, so the last attempts start
+            // at once.
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(pause) => {}
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "db_it.rs"]
+mod it;
 
 #[cfg(test)]
 mod tests {

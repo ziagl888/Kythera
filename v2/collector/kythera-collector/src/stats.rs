@@ -13,6 +13,7 @@ pub struct Stats {
     pub ws_connected: AtomicI64,
     pub ws_reconnects: AtomicU64,
     pub ws_control_errors: AtomicU64,
+    pub ws_queue_full: AtomicU64,
     pub parse_errors: AtomicU64,
     pub liq_dropped_not_universe: AtomicU64,
     pub rest_requests: AtomicU64,
@@ -42,6 +43,7 @@ pub struct Snapshot {
     pub ws_connected: i64,
     pub ws_reconnects: u64,
     pub ws_control_errors: u64,
+    pub ws_queue_full: u64,
     pub parse_errors: u64,
     pub liq_dropped_not_universe: u64,
     pub rest_requests: u64,
@@ -65,6 +67,14 @@ pub fn add(counter: &AtomicU64, n: u64) {
     counter.fetch_add(n, Ordering::Relaxed);
 }
 
+/// Lowers a gauge by one. It never goes below zero.
+pub fn dec(gauge: &AtomicU64) {
+    // The closure always returns `Some`, so the update cannot fail.
+    let _ = gauge.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+        Some(v.saturating_sub(1))
+    });
+}
+
 pub fn add_gauge(gauge: &AtomicI64, n: i64) {
     gauge.fetch_add(n, Ordering::Relaxed);
 }
@@ -80,6 +90,7 @@ impl Stats {
             ws_connected: self.ws_connected.load(Ordering::Relaxed),
             ws_reconnects: get(&self.ws_reconnects),
             ws_control_errors: get(&self.ws_control_errors),
+            ws_queue_full: get(&self.ws_queue_full),
             parse_errors: get(&self.parse_errors),
             liq_dropped_not_universe: get(&self.liq_dropped_not_universe),
             rest_requests: get(&self.rest_requests),

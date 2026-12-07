@@ -258,6 +258,10 @@ pub struct WsCfg {
     pub max_conn_age_secs: u64,
     pub backoff_min_ms: u64,
     pub backoff_max_ms: u64,
+    /// Longest wait for a free place in the row queue. After that the
+    /// message is dropped and counted, and the connection reconnects, so
+    /// the outage is in `stream_gaps`.
+    pub queue_send_timeout_ms: u64,
 }
 
 impl Default for WsCfg {
@@ -271,6 +275,7 @@ impl Default for WsCfg {
             max_conn_age_secs: 23 * 3600,
             backoff_min_ms: 1_000,
             backoff_max_ms: 60_000,
+            queue_send_timeout_ms: 5_000,
         }
     }
 }
@@ -286,6 +291,10 @@ pub struct RestCfg {
     pub funding_per_5min: u32,
     pub timeout_secs: u64,
     pub max_retries: u32,
+    /// Percent of each budget that only live requests can use (premiumIndex,
+    /// exchangeInfo, funding, the newest open interest points). The load of
+    /// old candles and old open interest pages gets the rest.
+    pub live_reserve_pct: u32,
 }
 
 impl Default for RestCfg {
@@ -296,6 +305,7 @@ impl Default for RestCfg {
             funding_per_5min: 300,
             timeout_secs: 15,
             max_retries: 3,
+            live_reserve_pct: 10,
         }
     }
 }
@@ -307,6 +317,14 @@ pub struct DbCfg {
     pub flush_ms: u64,
     /// Capacity of the bounded row queue between collectors and writer.
     pub queue_rows: usize,
+    /// Longest time to open a database connection.
+    pub connect_timeout_secs: u64,
+    /// Longest time of one database statement. After that the connection
+    /// is dropped and the statement counts as failed.
+    pub statement_timeout_secs: u64,
+    /// The connection has no TLS. With `false` the collector does not
+    /// start when the database host is not the local machine.
+    pub allow_plaintext_remote: bool,
 }
 
 impl Default for DbCfg {
@@ -315,6 +333,9 @@ impl Default for DbCfg {
             batch_rows: 1_000,
             flush_ms: 1_000,
             queue_rows: 50_000,
+            connect_timeout_secs: 10,
+            statement_timeout_secs: 30,
+            allow_plaintext_remote: false,
         }
     }
 }
@@ -395,6 +416,15 @@ impl Config {
         if rest.funding_per_5min == 0 || rest.funding_per_5min > 500 {
             bail!("rest.funding_per_5min must be 1..=500");
         }
+        if rest.live_reserve_pct > 90 {
+            bail!("rest.live_reserve_pct must be 0..=90");
+        }
+        if ws.queue_send_timeout_ms == 0 || ws.queue_send_timeout_ms > 60_000 {
+            bail!("websocket.queue_send_timeout_ms must be 1..=60000");
+        }
+        if self.db.connect_timeout_secs == 0 || self.db.statement_timeout_secs == 0 {
+            bail!("db.connect_timeout_secs and db.statement_timeout_secs must be > 0");
+        }
         if self.open_interest.backfill_days > OI_HISTORY_DAYS {
             bail!("open_interest.backfill_days must be <= {OI_HISTORY_DAYS}");
         }
@@ -460,6 +490,17 @@ mod tests {
         assert!(err.is_err());
         let err = Config::from_toml("[candles]\nintervals = [\"7m\"]\n");
         assert!(err.is_err());
+    }
+
+    /// Oracle: spec-anchored — review findings H3 and H4: a reserve of the
+    /// full budget would stop each backfill request, and without a timeout
+    /// a silent database connection stops the writer.
+    #[test]
+    fn rejects_values_that_stop_the_collector() {
+        assert!(Config::from_toml("[rest]\nlive_reserve_pct = 100\n").is_err());
+        assert!(Config::from_toml("[db]\nstatement_timeout_secs = 0\n").is_err());
+        assert!(Config::from_toml("[db]\nconnect_timeout_secs = 0\n").is_err());
+        assert!(Config::from_toml("[websocket]\nqueue_send_timeout_ms = 0\n").is_err());
     }
 
     /// Oracle: spec-anchored — a typo in a key must not be ignored silently.

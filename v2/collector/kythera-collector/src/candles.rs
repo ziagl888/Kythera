@@ -22,10 +22,10 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::binance::parse::parse_klines_rest;
-use crate::binance::rest::{Budget, RestClient, klines_weight};
+use crate::binance::rest::{Budget, Priority, RestClient, is_cancelled, klines_weight};
 use crate::config::CandlesCfg;
 use crate::model::{Interval, Row, now_ms};
-use crate::stats::Stats;
+use crate::stats::{self, Stats};
 use crate::universe::Universe;
 
 /// Largest `limit` for one klines request. 499 gives the lowest request
@@ -165,9 +165,17 @@ impl CandleReconciler {
                 let work = futures_util::stream::iter(jobs)
                     .for_each_concurrent(self.cfg.rest_concurrency, |(symbol, iv)| {
                         let this = &self;
+                        let cancel = &cancel;
                         async move {
-                            if let Err(e) = this.fill_series(&symbol, iv).await {
-                                tracing::warn!(symbol, tf = iv.code(), error = %format!("{e:#}"), "candles: REST fill failed");
+                            match this.fill_series(&symbol, iv, cancel).await {
+                                // Counted at the time of the event, so the
+                                // heartbeat shows the open rest of the pass.
+                                Ok(true) => stats::dec(&this.stats.candle_keys_lagging),
+                                Ok(false) => {}
+                                Err(e) if is_cancelled(&e) => {}
+                                Err(e) => {
+                                    tracing::warn!(symbol, tf = iv.code(), error = %format!("{e:#}"), "candles: REST fill failed");
+                                }
                             }
                         }
                     });
@@ -212,8 +220,14 @@ impl CandleReconciler {
         jobs
     }
 
-    /// Loads all missing candles of one series, oldest first.
-    async fn fill_series(&self, symbol: &str, iv: Interval) -> Result<()> {
+    /// Loads all missing candles of one series, oldest first. Returns true
+    /// when the series is complete after the call.
+    async fn fill_series(
+        &self,
+        symbol: &str,
+        iv: Interval,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
         for _ in 0..MAX_PAGES_PER_PASS {
             let head = lock(&self.heads).head(symbol, iv);
             let Some(plan) = plan_fetch(
@@ -223,7 +237,7 @@ impl CandleReconciler {
                 self.cfg.backfill_ms(iv),
                 MAX_KLINES_LIMIT,
             ) else {
-                return Ok(());
+                return Ok(true);
             };
             let query = [
                 ("symbol", symbol.to_owned()),
@@ -237,6 +251,10 @@ impl CandleReconciler {
                     "/fapi/v1/klines",
                     &query,
                     Budget::Weight(klines_weight(plan.limit)),
+                    // Candles can be loaded again later; premiumIndex and
+                    // the universe cannot wait.
+                    Priority::Backfill,
+                    cancel,
                 )
                 .await?;
             let now = now_ms();
@@ -249,12 +267,12 @@ impl CandleReconciler {
                 .map_or_else(|| last_closed_open(now, iv.ms()), |c| c.open_ms);
             for candle in candles {
                 if self.rows.send(Row::Candle(candle)).await.is_err() {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             lock(&self.heads).advance(symbol, iv, new_head);
         }
-        Ok(())
+        Ok(false)
     }
 }
 

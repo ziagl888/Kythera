@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::binance::parse::{SymbolInfo, parse_exchange_info};
-use crate::binance::rest::{Budget, RestClient};
+use crate::binance::rest::{Budget, Priority, RestClient, is_cancelled};
 use crate::config::UniverseCfg;
 use crate::db::Db;
 use crate::stats::Stats;
@@ -117,10 +117,20 @@ pub struct UniverseTask {
 
 impl UniverseTask {
     /// Fetches exchangeInfo once, stores the result and publishes it.
-    pub async fn refresh(&self, prev_active: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    pub async fn refresh(
+        &self,
+        prev_active: &BTreeSet<String>,
+        cancel: &CancellationToken,
+    ) -> Result<BTreeSet<String>> {
         let body = self
             .rest
-            .get("/fapi/v1/exchangeInfo", &[], Budget::Weight(1))
+            .get(
+                "/fapi/v1/exchangeInfo",
+                &[],
+                Budget::Weight(1),
+                Priority::Live,
+                cancel,
+            )
             .await?;
         let snapshot = parse_exchange_info(&body)?;
         let plan = plan_universe(&self.cfg, prev_active, &snapshot)?;
@@ -154,8 +164,9 @@ impl UniverseTask {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(period) => {}
             }
-            match self.refresh(&prev_active).await {
+            match self.refresh(&prev_active, &cancel).await {
                 Ok(active) => prev_active = active,
+                Err(e) if is_cancelled(&e) => return,
                 Err(e) => {
                     tracing::warn!(error = %format!("{e:#}"), "universe refresh failed; last universe stays active")
                 }
