@@ -4,6 +4,7 @@ This crate tests two ideas one time each. The rules are in `PREREGISTRATION.md`.
 A third idea in that file needs forward data. It has no code yet.
 
 The rules of the market situation test are in `PREREGISTRATION_STATE.md`.
+It failed. The values are in `RESULT_STATE.md`.
 
 <!-- ste-waiver: "funding" and "carry" are fixed domain terms of futures markets -->
 
