@@ -291,7 +291,11 @@ fn fit(rows: &[Vec<f64>], values: &[bool]) -> Result<Vec<f64>> {
             }
             scale /= 2.0;
             if scale < 1e-6 {
-                return Ok(weights);
+                // Rounding can stop the last step. A large step means failure.
+                if step.iter().all(|s| s.abs() < 1e-4) {
+                    return Ok(weights);
+                }
+                bail!("the regression stopped before it converged");
             }
         }
     }

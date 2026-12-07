@@ -82,6 +82,7 @@ Three forecasts give a probability for each target and each day.
 
 - Subtract the training mean from each input and divide by the training standard deviation. Then limit it to -5 and +5.
 - The regression uses a ridge penalty of 1 on the sum of the log loss. The constant term has no penalty.
+  The penalty term is half the sum of the squared weights.
 - Fit the model again at the start of each calendar quarter.
 - Training days are all earlier days whose 7-day target ended before the quarter.
 - There is one variant. Do not search for other inputs or values.
