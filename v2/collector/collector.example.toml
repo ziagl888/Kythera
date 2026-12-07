@@ -5,6 +5,8 @@
 
 [binance]
 rest_base = "https://fapi.binance.com"
+# Use the path /market/stream. The older path /stream accepts SUBSCRIBE but
+# sends no data (live test 2026-12-07).
 ws_base = "wss://fstream.binance.com/market/stream"
 
 [universe]

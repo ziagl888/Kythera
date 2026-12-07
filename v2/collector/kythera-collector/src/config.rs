@@ -39,6 +39,8 @@ pub struct Config {
 pub struct BinanceCfg {
     pub rest_base: String,
     /// Combined-stream endpoint. Streams are added with SUBSCRIBE messages.
+    /// Live test 2026-12-07: the older path `/stream` accepts each SUBSCRIBE
+    /// but sends no data. Only `/market/stream` sends the market streams.
     pub ws_base: String,
 }
 
