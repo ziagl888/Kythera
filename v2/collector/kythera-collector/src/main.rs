@@ -471,11 +471,14 @@ async fn wait_for_end(
 ) -> (Result<()>, Option<Result<()>>) {
     let outcome = tokio::select! {
         joined = &mut *writer => {
-            // The writer ends by itself only when it gave up rows.
+            // The writer ends by itself only when it gave up rows. At a stop
+            // it ends too, as soon as all senders are gone.
             let result = writer_result(joined);
             let outcome = match &result {
-                Ok(()) => Err(anyhow::anyhow!("database writer ended unexpectedly")),
-                Err(_) => Ok(()),
+                Ok(()) if !cancel.is_cancelled() => {
+                    Err(anyhow::anyhow!("database writer ended unexpectedly"))
+                }
+                _ => Ok(()),
             };
             return (outcome, Some(result));
         }
@@ -484,15 +487,15 @@ async fn wait_for_end(
             tracing::info!("--run-for-secs elapsed; shutdown starts");
             Ok(())
         }
-        ended = tasks.join_next() => {
+        ended = tasks.join_next() => match ended {
+            // The tasks end at the stop signal, and one can be seen before
+            // the signal itself.
+            Some(Ok(_)) if cancel.is_cancelled() => Ok(()),
             // No task ends by itself during normal operation.
-            let name = match ended {
-                Some(Ok(name)) => name.to_owned(),
-                Some(Err(e)) => format!("task failure: {e}"),
-                None => "no task".to_owned(),
-            };
-            Err(anyhow::anyhow!("task '{name}' ended unexpectedly"))
-        }
+            Some(Ok(name)) => Err(anyhow::anyhow!("task '{name}' ended unexpectedly")),
+            Some(Err(e)) => Err(anyhow::anyhow!("task failure: {e}")),
+            None => Err(anyhow::anyhow!("no task is running")),
+        },
     };
     (outcome, None)
 }
