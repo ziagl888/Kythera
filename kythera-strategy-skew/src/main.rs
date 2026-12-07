@@ -10,9 +10,10 @@ use anyhow::{Context, Result, bail};
 use kythera_backtest::market::{DAY_MS, WEEK_MS};
 use kythera_backtest::report::{max_drawdown, mean_without_best, net_returns, stats};
 use kythera_backtest::{Market, Outcome, Week, run};
+use kythera_history::exclusions::EXCLUDED_SYMBOLS;
 use kythera_history::read::load_market;
 use kythera_history::time_util::{date_ms, format_date, mondays, year};
-use kythera_history::{Dataset, SYNC_STATUS, local_symbols};
+use kythera_history::{Dataset, SYNC_STATUS, local_symbols, sync_from_month};
 use kythera_strategy_skew::{SkewRank, sim_config, study};
 
 const USAGE: &str = "\
@@ -29,6 +30,8 @@ evaluate   pre-registered rules on 2020-01-01 to 2025-06-30, exactly once
 ";
 
 const SEEN_FROM: &str = "2025-07-01";
+/// The evaluation needs a complete sync that starts at this month or earlier.
+const EVALUATION_SYNC_FROM: &str = "2020-01";
 
 struct Args {
     root: PathBuf,
@@ -75,7 +78,7 @@ fn symbol_list(path: &Path) -> Result<Vec<String>> {
 }
 
 fn strategy(root: &Path) -> Result<SkewRank> {
-    let path = root.join("excluded_symbols.txt");
+    let path = root.join(EXCLUDED_SYMBOLS);
     // Without this list TradFi symbols would enter the ranking.
     Ok(SkewRank {
         excluded: symbol_list(&path)?,
@@ -332,13 +335,24 @@ fn simulate(root: &Path, data_from: i64, from: i64, to: i64) -> Result<(String, 
     Ok((report(&base, &doubled)?, csv))
 }
 
-fn write_reports(root: &Path, name: &str, text: &str, csv: &str) -> Result<()> {
+/// Saves the report and the weekly rows below `<root>/reports`.
+fn save_reports(root: &Path, name: &str, text: &str, csv: &str) -> Result<()> {
     let dir = root.join("reports");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(format!("{name}.md")), text)?;
     std::fs::write(dir.join(format!("{name}_weeks.csv")), csv)?;
-    println!("{text}");
     Ok(())
+}
+
+/// The completeness marker must state a full sync from 2020-01 or earlier.
+fn check_sync_status(text: &str) -> Result<()> {
+    match sync_from_month(text) {
+        Some(month) if month <= EVALUATION_SYNC_FROM => Ok(()),
+        Some(month) => bail!(
+            "the complete sync starts at {month}, the evaluation needs {EVALUATION_SYNC_FROM}: run `kythera-history sync` without --from"
+        ),
+        None => bail!("unreadable completeness marker: {}", text.trim()),
+    }
 }
 
 fn develop(args: &Args) -> Result<()> {
@@ -349,7 +363,9 @@ fn develop(args: &Args) -> Result<()> {
     }
     let to = date_ms(args.to.as_deref().unwrap_or("2026-12-01"))?;
     let (text, csv) = simulate(&args.root, seen, from, to)?;
-    write_reports(&args.root, "skew_develop", &text, &csv)
+    save_reports(&args.root, "skew_develop", &text, &csv)?;
+    println!("{text}");
+    Ok(())
 }
 
 fn evaluate(args: &Args) -> Result<()> {
@@ -360,14 +376,17 @@ fn evaluate(args: &Args) -> Result<()> {
     if marker.exists() {
         bail!("the evaluation ran already: {}", marker.display());
     }
-    if !args.root.join(SYNC_STATUS).exists() {
-        bail!("no complete sync of this data root: run `kythera-history sync` first");
-    }
+    let status = std::fs::read_to_string(args.root.join(SYNC_STATUS))
+        .context("no complete sync of this data root: run `kythera-history sync` first")?;
+    check_sync_status(&status)?;
     let from = date_ms("2020-01-01")?;
     // Decisions up to 2025-06-23, exit on 2025-06-30.
     let (text, csv) = simulate(&args.root, from, from, date_ms(SEEN_FROM)?)?;
+    // The result must be saved before the marker blocks every further run.
+    save_reports(&args.root, "skew_evaluation", &text, &csv)?;
     std::fs::write(&marker, "evaluation of 2020-01-01 to 2025-06-30 done\n")?;
-    write_reports(&args.root, "skew_evaluation", &text, &csv)
+    println!("{text}");
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -381,5 +400,18 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_evaluation_needs_a_sync_from_2020_01() {
+        assert!(check_sync_status("712 symbols from 2020-01").is_ok());
+        assert!(check_sync_status("712 symbols from 2019-12").is_ok());
+        assert!(check_sync_status("712 symbols from 2024-01").is_err());
+        assert!(check_sync_status("").is_err());
     }
 }
