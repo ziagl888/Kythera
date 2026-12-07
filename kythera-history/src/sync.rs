@@ -247,6 +247,39 @@ pub async fn sync(options: &Options) -> Result<Summary> {
     Ok(summary)
 }
 
+/// Downloads the named archive files. A key that the archive does not have
+/// counts as absent, not as failed.
+pub async fn mirror_keys(files: Vec<(String, PathBuf)>, jobs: usize) -> Result<(Summary, usize)> {
+    let client = client()?;
+    let permits = Arc::new(Semaphore::new(jobs.max(1)));
+    let total = files.len();
+    let mut downloads = JoinSet::new();
+    for (key, dir) in files {
+        let (client, permits) = (client.clone(), permits.clone());
+        downloads.spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            let result = fetch_file(&client, &key, &dir).await;
+            (key, result)
+        });
+    }
+    let (mut summary, mut absent, mut done_count) = (Summary::default(), 0, 0usize);
+    while let Some(done) = downloads.join_next().await {
+        let (key, result) = done?;
+        match result {
+            Ok(true) => summary.downloaded += 1,
+            Ok(false) => summary.present += 1,
+            // `get` reports a missing file as "404 <url>".
+            Err(e) if e.to_string().starts_with("404 ") => absent += 1,
+            Err(e) => summary.failed.push(format!("{key}: {e:#}")),
+        }
+        done_count += 1;
+        if done_count.is_multiple_of(5_000) {
+            println!("{done_count}/{total}");
+        }
+    }
+    Ok((summary, absent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
