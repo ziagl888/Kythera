@@ -241,21 +241,32 @@ fn gaps(ends: &[(String, i64, i64)], end: i64, delisted: &[&str]) -> Vec<String>
     out
 }
 
-/// Stops the forward run if a traded symbol has incomplete data.
+/// The symbols that had data shortly before the test. A download that stopped
+/// before the first entry leaves no signal row, so the rows cannot tell.
+fn watched(
+    loaded: &[(String, i64, i64)],
+    eligible: &[(String, i64)],
+    alive: i64,
+) -> Vec<(String, i64, i64)> {
+    let names: BTreeSet<&str> = loaded.iter().map(|e| e.0.as_str()).collect();
+    let mut out: Vec<(String, i64, i64)> = loaded
+        .iter()
+        .filter(|e| e.1 >= alive || e.0 == "BTCUSDT")
+        .cloned()
+        .collect();
+    out.extend(
+        eligible
+            .iter()
+            .filter(|(name, kline)| *kline >= alive && !names.contains(name.as_str()))
+            // Funding of a symbol outside the universe is not loaded.
+            .map(|(name, kline)| (name.clone(), *kline, *kline)),
+    );
+    out
+}
+
+/// Stops the forward run if a symbol has incomplete data.
 fn check_coverage(root: &Path, table: &Table, p: &Period) -> Result<()> {
-    let traded: BTreeSet<usize> = table
-        .rows
-        .iter()
-        .filter(|r| r.time >= p.from)
-        .map(|r| r.symbol)
-        .collect();
-    let ends: Vec<(String, i64, i64)> = table
-        .ends
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| traded.contains(i) || e.0 == "BTCUSDT")
-        .map(|(_, e)| e.clone())
-        .collect();
+    let ends = watched(&table.ends, &table.eligible, p.from - 40 * DAY_MS);
     let list = std::fs::read_to_string(root.join(DELISTED)).unwrap_or_default();
     let delisted: Vec<&str> = list.lines().map(str::trim).collect();
     let found = gaps(&ends, p.end, &delisted);
@@ -327,6 +338,27 @@ mod tests {
         let early = ends(end - 20 * DAY_MS, end - 20 * DAY_MS);
         assert_eq!(gaps(&early, end, &[]).len(), 1);
         assert!(gaps(&early, end, &["X"]).is_empty());
+    }
+
+    #[test]
+    fn a_download_that_stopped_before_the_test_is_still_checked() {
+        let from = date_ms("2026-12-08").unwrap();
+        let end = date_ms("2027-07-01").unwrap();
+        let stalled = from - 7 * DAY_MS;
+        let old = from - 400 * DAY_MS;
+        let loaded = vec![
+            ("MEMBER".to_string(), stalled, stalled),
+            ("GONE".to_string(), old, old),
+        ];
+        let eligible = vec![
+            ("MEMBER".to_string(), stalled),
+            ("GONE".to_string(), old),
+            ("OUTSIDE".to_string(), stalled),
+        ];
+        let found = gaps(&watched(&loaded, &eligible, from - 40 * DAY_MS), end, &[]);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].starts_with("MEMBER"));
+        assert!(found[1].starts_with("OUTSIDE"));
     }
 
     #[test]

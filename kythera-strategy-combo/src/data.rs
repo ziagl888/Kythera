@@ -92,6 +92,8 @@ pub struct Table {
     pub members: usize,
     /// Per symbol: name, end of the last kline and time of the last funding.
     pub ends: Vec<(String, i64, i64)>,
+    /// End of the last kline of every symbol that may enter the universe.
+    pub eligible: Vec<(String, i64)>,
 }
 
 pub fn month_start(year: i64, month0: i64) -> Result<i64> {
@@ -134,8 +136,13 @@ fn turnover(bars: &[Bar], months: &[i64]) -> Vec<f64> {
         .collect()
 }
 
-/// The universe of each month.
-fn universe(root: &Path, months: &[i64], end: i64) -> Result<Vec<Vec<String>>> {
+/// The universe of each month and the end of the data of every candidate.
+struct Universe {
+    months: Vec<Vec<String>>,
+    eligible: Vec<(String, i64)>,
+}
+
+fn universe(root: &Path, months: &[i64], end: i64) -> Result<Universe> {
     let excluded = std::fs::read_to_string(root.join("excluded_symbols.txt"))
         .context("the TradFi list is missing; run kythera-history sync")?;
     let excluded: BTreeSet<&str> = excluded.lines().map(str::trim).collect();
@@ -146,15 +153,16 @@ fn universe(root: &Path, months: &[i64], end: i64) -> Result<Vec<Vec<String>>> {
         .collect();
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let chunk = symbols.len().div_ceil(threads).max(1);
-    let volumes = std::thread::scope(|scope| -> Result<Vec<(String, Vec<f64>)>> {
+    let volumes = std::thread::scope(|scope| -> Result<Vec<(String, Vec<f64>, i64)>> {
         let handles: Vec<_> = symbols
             .chunks(chunk)
             .map(|part| {
-                scope.spawn(move || -> Result<Vec<(String, Vec<f64>)>> {
+                scope.spawn(move || -> Result<Vec<(String, Vec<f64>, i64)>> {
                     part.iter()
                         .map(|s| {
                             let bars = read_bars(root, Dataset::Klines15m, s, 0, end)?;
-                            Ok((s.clone(), turnover(&bars, months)))
+                            let last = bars.last().map_or(0, |b| b.open_time + b_len());
+                            Ok((s.clone(), turnover(&bars, months), last))
                         })
                         .collect()
                 })
@@ -169,11 +177,12 @@ fn universe(root: &Path, months: &[i64], end: i64) -> Result<Vec<Vec<String>>> {
         }
         Ok(all)
     })?;
-    Ok((0..months.len())
+    let eligible = volumes.iter().map(|(s, _, e)| (s.clone(), *e)).collect();
+    let ranking = (0..months.len())
         .map(|m| {
             let mut ranked: Vec<(&String, f64)> = volumes
                 .iter()
-                .map(|(s, v)| (s, v[m]))
+                .map(|(s, v, _)| (s, v[m]))
                 .filter(|(_, v)| *v > 0.0)
                 .collect();
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
@@ -183,7 +192,11 @@ fn universe(root: &Path, months: &[i64], end: i64) -> Result<Vec<Vec<String>>> {
                 .map(|(s, _)| (*s).clone())
                 .collect()
         })
-        .collect())
+        .collect();
+    Ok(Universe {
+        months: ranking,
+        eligible,
+    })
 }
 
 /// Complete or partial bars of `step` length, stamped with their close time.
@@ -369,7 +382,10 @@ fn trades_of(
 pub fn build(root: &Path, end: i64) -> Result<Table> {
     let months = months(end)?;
     eprintln!("universe: reading all symbols");
-    let universe = universe(root, &months, end)?;
+    let Universe {
+        months: universe,
+        eligible,
+    } = universe(root, &months, end)?;
     let mut members: BTreeSet<String> = universe.iter().flatten().cloned().collect();
     members.insert("BTCUSDT".into());
     let wanted: Vec<String> = members.iter().cloned().collect();
@@ -499,6 +515,7 @@ pub fn build(root: &Path, end: i64) -> Result<Table> {
 
     Ok(Table {
         ends,
+        eligible,
         rows,
         start,
         closes,
