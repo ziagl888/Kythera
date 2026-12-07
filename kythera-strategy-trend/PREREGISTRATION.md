@@ -2,17 +2,19 @@
 
 Date: 2026-12-07. Task: T-2026-KYT-9050-167.
 
-This file is committed before any result of this strategy exists.
+The author commits this file before a result of this strategy exists.
 Nothing in this file changes after the evaluation. There is no parameter search and no machine learning.
+
+<!-- ste-waiver: "trend following", "moving average", "machine learning", "funding", "delisting" and "ranking" are technical names -->
 
 ## Source of the idea and prior knowledge
 
-Moving-average trend following is a common published method. It is not derived from our data.
+Moving-average trend following is a common published method. The rules do not come from our data.
 
 The evaluation period is not fully blind:
 
 - Public knowledge says that crypto trend following did well in 2020 and 2021. The author of these rules knows the price history of that time.
-- The data of 2020-01-01 to 2025-06-30 was used once before, for the weekly skewness ranking (T-2026-KYT-9050-165).
+- One test used the data of 2020-01-01 to 2025-06-30 before: the weekly skewness ranking (T-2026-KYT-9050-165).
 - The study `tsmom_study.md` of the old system rejected momentum on 4h and 6h bars. It used about one year of data until 2026-07.
 
 Points 2 and 3 of the success criterion exist because of the first item.
