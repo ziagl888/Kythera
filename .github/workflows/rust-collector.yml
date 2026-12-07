@@ -41,9 +41,11 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
+    # Each action is pinned to a full commit SHA (the tag is in the comment):
+    # a moved or compromised tag cannot change what runs here.
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -56,10 +58,10 @@ jobs:
           cargo --version
 
       - name: Cache cargo registry and build output
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-deny (pinned)
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-deny@0.22.3
 
