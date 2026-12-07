@@ -39,7 +39,7 @@ The price alone was also worse than the constant guess.
 | Long/short ratio | 18 % | 20 % | 24 % |
 
 Falls were more frequent after high funding and after a rise of open interest.
-These thirds use all test days, and no model could use this effect in advance.
+These thirds use all test days. The tested model could not use this effect in advance.
 Do not build a rule from this table and test it on the same months.
 
 The direction had no such pattern.
