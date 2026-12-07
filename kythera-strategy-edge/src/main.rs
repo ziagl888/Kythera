@@ -1,12 +1,14 @@
-//! Two one-time tests. See `PREREGISTRATION.md`.
+//! One-time tests. See `PREREGISTRATION.md`.
 //!
 //! `fetch <root>` loads spot candles and metrics from the public archive.
 //! `check <root>` prints data coverage and counts, and no return.
 //! `carry <root>` and `crowding <root>` run the one evaluation of each idea.
+//! `state-check <root>` and `state <root>` do the same for `PREREGISTRATION_STATE.md`.
 
 mod carry;
 mod crowding;
 mod data;
+mod state;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -75,7 +77,12 @@ fn bootstrap(daily: &[f64], block: usize, runs: usize) -> f64 {
             r
         })
         .collect();
-    let n = returns.len();
+    share_not_above_zero(&returns, block, runs)
+}
+
+/// Share of block bootstrap runs of `values` with a sum of 0 or less.
+fn share_not_above_zero(values: &[f64], block: usize, runs: usize) -> f64 {
+    let n = values.len();
     if n == 0 {
         return 1.0;
     }
@@ -87,7 +94,7 @@ fn bootstrap(daily: &[f64], block: usize, runs: usize) -> f64 {
             while taken < n {
                 let start = random.below(n);
                 let length = block.min(n - taken);
-                sum += (0..length).map(|i| returns[(start + i) % n]).sum::<f64>();
+                sum += (0..length).map(|i| values[(start + i) % n]).sum::<f64>();
                 taken += length;
             }
             sum <= 0.0
@@ -370,7 +377,9 @@ fn once(root: &Path, name: &str, report: impl Fn(&Path) -> Result<String>) -> Re
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [command, root] = args.as_slice() else {
-        bail!("usage: kythera-strategy-edge fetch|check|carry|crowding <data root>");
+        bail!(
+            "usage: kythera-strategy-edge fetch|check|carry|crowding|state-check|state <data root>"
+        );
     };
     let root = PathBuf::from(root);
     match command.as_str() {
@@ -378,6 +387,8 @@ async fn main() -> Result<()> {
         "check" => check(&root),
         "carry" => once(&root, "carry", report_carry),
         "crowding" => once(&root, "crowding", report_crowding),
+        "state-check" => state::check(&root),
+        "state" => once(&root, "state", state::report),
         _ => bail!("unknown command {command}"),
     }
 }

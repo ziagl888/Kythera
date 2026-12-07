@@ -36,14 +36,14 @@ fn ratio_at(rows: &[Metric], time: i64) -> Option<f64> {
         .filter(|x| x.is_finite())
 }
 
-fn interest_at(rows: &[Metric], time: i64) -> Option<f64> {
+pub fn interest_at(rows: &[Metric], time: i64) -> Option<f64> {
     usable(rows, time)
         .map(|m| m.open_interest)
         .filter(|x| x.is_finite())
 }
 
-/// The side that the rules give at `time`, if any.
-pub fn signal(rows: &[Metric], funding: &[Funding], time: i64) -> Option<Side> {
+/// The account ratio against its 30 days before, in standard deviations.
+pub fn ratio_z(rows: &[Metric], time: i64) -> Option<f64> {
     let now = ratio_at(rows, time)?;
     let past: Vec<f64> = (1..=30)
         .filter_map(|d| ratio_at(rows, time - d * DAY_MS))
@@ -57,7 +57,12 @@ pub fn signal(rows: &[Metric], funding: &[Funding], time: i64) -> Option<Side> {
     if spread <= 0.0 {
         return None;
     }
-    let z = (now - mean) / spread;
+    Some((now - mean) / spread)
+}
+
+/// The side that the rules give at `time`, if any.
+pub fn signal(rows: &[Metric], funding: &[Funding], time: i64) -> Option<Side> {
+    let z = ratio_z(rows, time)?;
     let rise = interest_at(rows, time)? / interest_at(rows, time - 3 * DAY_MS)? - 1.0;
     let from = funding.partition_point(|f| f.time < time - 3 * DAY_MS);
     let to = funding.partition_point(|f| f.time < time);
