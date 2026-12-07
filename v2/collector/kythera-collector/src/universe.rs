@@ -196,23 +196,24 @@ mod tests {
         let cfg = UniverseCfg::default();
         let plan = plan_universe(&cfg, &BTreeSet::new(), &fixture()).expect("plan");
         let active: Vec<&str> = plan.universe.active.iter().map(String::as_str).collect();
-        assert_eq!(active.len(), 3);
+        assert_eq!(active.len(), 2);
         assert!(active.contains(&"BTCUSDT"));
-        assert!(active.contains(&"XAUUSDT"));
+        // Decision of 2026-12-07: TRADIFI_PERPETUAL is not in the default.
+        assert!(!active.contains(&"XAUUSDT"));
+        assert!(!plan.universe.eligible.contains("XAUUSDT"));
         assert!(!active.contains(&"OMGUSDT"));
         assert!(!active.contains(&"BTCUSDC"));
         assert!(!active.contains(&"BTCUSDT_261225"));
         // SETTLING is eligible (liquidations still count) but not active.
         assert!(plan.universe.eligible.contains("OMGUSDT"));
-        assert_eq!(plan.listed.len(), 3);
+        assert_eq!(plan.listed.len(), 2);
         assert!(plan.delisted.is_empty());
     }
 
     /// Oracle: spec-anchored — configuration narrows the universe.
     #[test]
-    fn contract_type_ascii_and_exclude_filters() {
+    fn ascii_and_exclude_filters() {
         let cfg = UniverseCfg {
-            contract_types: vec!["PERPETUAL".to_owned()],
             ascii_only: true,
             ..UniverseCfg::default()
         };
@@ -220,12 +221,25 @@ mod tests {
         assert_eq!(plan.universe.active, set(&["BTCUSDT"]));
 
         let cfg = UniverseCfg {
-            exclude: vec!["XAUUSDT".to_owned()],
+            exclude: vec!["BTCUSDT".to_owned()],
             ..UniverseCfg::default()
         };
         let plan = plan_universe(&cfg, &BTreeSet::new(), &fixture()).expect("plan");
-        assert!(!plan.universe.active.contains("XAUUSDT"));
-        assert_eq!(plan.universe.active.len(), 2);
+        assert!(!plan.universe.active.contains("BTCUSDT"));
+        assert_eq!(plan.universe.active.len(), 1);
+    }
+
+    /// Oracle: spec-anchored — decision of 2026-12-07: TradFi contracts stay
+    /// available through the configuration.
+    #[test]
+    fn contract_types_add_tradfi() {
+        let cfg = UniverseCfg {
+            contract_types: vec!["PERPETUAL".to_owned(), "TRADIFI_PERPETUAL".to_owned()],
+            ..UniverseCfg::default()
+        };
+        let plan = plan_universe(&cfg, &BTreeSet::new(), &fixture()).expect("plan");
+        assert!(plan.universe.active.contains("XAUUSDT"));
+        assert_eq!(plan.universe.active.len(), 3);
     }
 
     /// Oracle: spec-anchored — requirement 1: a new listing is taken at
@@ -234,7 +248,7 @@ mod tests {
     fn reports_listings_and_delistings() {
         let cfg = UniverseCfg::default();
         // OMGUSDT was collected before and is SETTLING now.
-        let prev = set(&["BTCUSDT", "OMGUSDT", "XAUUSDT"]);
+        let prev = set(&["BTCUSDT", "OMGUSDT"]);
         let plan = plan_universe(&cfg, &prev, &fixture()).expect("plan");
         assert_eq!(plan.delisted, vec!["OMGUSDT".to_owned()]);
         assert_eq!(plan.listed.len(), 1);

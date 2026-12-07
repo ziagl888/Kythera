@@ -76,7 +76,7 @@ impl Default for UniverseCfg {
         Self {
             refresh_secs: 60,
             quote_assets: vec!["USDT".to_owned()],
-            contract_types: vec!["PERPETUAL".to_owned(), "TRADIFI_PERPETUAL".to_owned()],
+            contract_types: vec!["PERPETUAL".to_owned()],
             ascii_only: false,
             exclude: Vec::new(),
             include: Vec::new(),
@@ -221,17 +221,10 @@ pub struct WhaleCfg {
 
 impl Default for WhaleCfg {
     fn default() -> Self {
-        let thresholds = [
-            ("BTCUSDT", Decimal::from(1_000_000)),
-            ("ETHUSDT", Decimal::from(500_000)),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect();
         Self {
             enabled: true,
-            default_threshold_usdt: Decimal::from(100_000),
-            thresholds,
+            default_threshold_usdt: Decimal::from(25_000),
+            thresholds: BTreeMap::new(),
         }
     }
 }
@@ -459,16 +452,26 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Oracle: spec-anchored — requirement 6 (default 100k, BTC/ETH higher).
+    /// Oracle: spec-anchored — decision of 2026-12-07: 25 000 USDT for all
+    /// symbols, no special values.
     #[test]
-    fn whale_threshold_default_and_override() {
+    fn whale_threshold_is_25k_for_every_symbol() {
         let cfg = Config::default();
-        assert_eq!(cfg.whales.threshold_for("SOLUSDT"), Decimal::from(100_000));
+        for symbol in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            assert_eq!(cfg.whales.threshold_for(symbol), Decimal::from(25_000));
+        }
+        assert!(cfg.whales.thresholds.is_empty());
+    }
+
+    /// Oracle: spec-anchored — AK24: the threshold applies per symbol.
+    #[test]
+    fn whale_threshold_per_symbol_override() {
+        let cfg = Config::from_toml("[whales.thresholds]\nBTCUSDT = 1000000\n").expect("parse");
         assert_eq!(
             cfg.whales.threshold_for("BTCUSDT"),
             Decimal::from(1_000_000)
         );
-        assert!(cfg.whales.threshold_for("ETHUSDT") > cfg.whales.threshold_for("SOLUSDT"));
+        assert_eq!(cfg.whales.threshold_for("ETHUSDT"), Decimal::from(25_000));
     }
 
     /// Oracle: spec-anchored — the committed example file must stay loadable.
@@ -477,6 +480,14 @@ mod tests {
         let text = include_str!("../../collector.example.toml");
         let cfg = Config::from_toml(text).expect("example config must parse");
         assert_eq!(cfg.candles.parsed_intervals().len(), 5);
+        // The file says that each value in it is the built-in default.
+        let default = Config::default();
+        assert_eq!(cfg.universe.contract_types, default.universe.contract_types);
+        assert_eq!(
+            cfg.whales.default_threshold_usdt,
+            default.whales.default_threshold_usdt
+        );
+        assert_eq!(cfg.whales.thresholds, default.whales.thresholds);
     }
 
     /// Oracle: spec-anchored — Binance limit of 1024 streams per connection.

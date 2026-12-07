@@ -12,8 +12,9 @@ ws_base = "wss://fstream.binance.com/market/stream"
 [universe]
 refresh_secs = 60
 quote_assets = ["USDT"]
-# PERPETUAL = crypto perpetuals, TRADIFI_PERPETUAL = stock/commodity perpetuals.
-contract_types = ["PERPETUAL", "TRADIFI_PERPETUAL"]
+# PERPETUAL = crypto perpetuals. Add "TRADIFI_PERPETUAL" to collect the
+# stock and commodity perpetuals too.
+contract_types = ["PERPETUAL"]
 ascii_only = false
 exclude = []
 include = []
@@ -56,11 +57,11 @@ idle_timeout_secs = 100
 [whales]
 enabled = true
 # One aggTrade is a whale trade when price * quantity >= threshold (USDT).
-default_threshold_usdt = 100000
+default_threshold_usdt = 25000
 
+# Optional threshold per symbol. It overrides the default. Empty by default.
 [whales.thresholds]
-BTCUSDT = 1000000
-ETHUSDT = 500000
+# BTCUSDT = 1000000
 
 [websocket]
 max_streams_per_conn = 200

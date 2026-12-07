@@ -116,11 +116,11 @@ The template is `collector.example.toml`. An unknown key stops the start.
 | Section | Important values | Default |
 |---|---|---|
 | `[binance]` | `rest_base`, `ws_base` | `https://fapi.binance.com`, `wss://fstream.binance.com/market/stream` |
-| `[universe]` | `quote_assets`, `contract_types`, `exclude`, `include`, `min_keep_ratio` | USDT, `PERPETUAL` and `TRADIFI_PERPETUAL`, 0.5 |
+| `[universe]` | `quote_assets`, `contract_types`, `exclude`, `include`, `min_keep_ratio` | USDT, `PERPETUAL`, 0.5 |
 | `[candles]` | `intervals`, `backfill_days` per interval | 5m 3 days, 15m 7, 1h 30, 4h 90, 1d 365 |
 | `[open_interest]` | `backfill_days`, `overlap_points` | 30 days, 3 points |
 | `[funding]` | `premium_poll_secs`, `premium_store_secs`, `backfill_days` | 60 s, 300 s, 30 days |
-| `[whales]` | `default_threshold_usdt`, `[whales.thresholds]` | 100 000, BTCUSDT 1 000 000, ETHUSDT 500 000 |
+| `[whales]` | `default_threshold_usdt`, `[whales.thresholds]` | 25 000, no value per symbol |
 | `[websocket]` | `max_streams_per_conn`, `backoff_min_ms`, `backoff_max_ms`, `queue_send_timeout_ms` | 200, 1 000, 60 000, 5 000 |
 | `[rest]` | `weight_per_minute`, `futures_data_per_5min`, `funding_per_5min`, `live_reserve_pct` | 1 800, 900, 300, 10 |
 | `[db]` | `batch_rows`, `flush_ms`, `queue_rows`, `connect_timeout_secs`, `statement_timeout_secs`, `allow_plaintext_remote` | 1 000, 1 000, 50 000, 10, 30, `false` |
@@ -166,7 +166,7 @@ All programs of one IP address share one REST budget at Binance.
 ### Gates
 
 The four gates run on the local machine. The workflow `.github/workflows/rust-collector.yml` also runs them on GitHub.
-Status 2026-12-07: The workflow commit is on the remote branch. A green run on GitHub is OPEN, see the SPEC, "CI status".
+Status 2026-12-07: The workflow runs on the feature branch. The SPEC, "CI status", gives the result.
 
 ```text
 cargo fmt --all --check
@@ -198,7 +198,7 @@ The reason: The Python collectors of the same machine used almost all the weight
 
 | Measurement | Result |
 |---|---|
-| Symbols in the universe | 772 collected, 961 in the snapshot |
+| Symbols in the universe | 772 collected, 961 in the snapshot (the default had `TRADIFI_PERPETUAL` at that time) |
 | WebSocket connections | 25 (20 candles, 4 aggTrade, 1 liquidations) |
 | Streams | 3 860 candle streams, 772 aggTrade streams, 1 liquidation stream |
 | Messages | 521 912 candles, 325 051 aggTrade, 173 liquidations |
@@ -255,7 +255,7 @@ In shadow operation both run at the same time. A comparison over equal periods s
 | Open interest | `oi_5m` (`ts, symbol`) | `open_interest` | Join on `symbol, ts`. Count the absent points on each side. |
 | Liquidations | `liq_events` (`ts, symbol, side, price`) | `liquidations` | Join on `symbol, trade_time, side, price`. Both sides are samples, small differences are normal. |
 | Funding | `funding_rates` (`symbol, funding_time`) | `funding_rates` | Join on `symbol` and the funding time, rounded to the minute. |
-| Whale trades | JSON files `whale_trades_<date>.json`, threshold 25 000 USDT | `whale_trades`, threshold 100 000 USDT | Compare only trades above the higher threshold. Load the files into a table first. |
+| Whale trades | JSON files `whale_trades_<date>.json`, threshold 25 000 USDT | `whale_trades`, threshold 25 000 USDT | Same threshold. Join on `symbol`, trade time in milliseconds and price: the files have no trade ID. Load the files into a table first. |
 
 Procedure:
 
@@ -265,8 +265,17 @@ Procedure:
 4. Compare the number of rows and the values per table for the same period.
 5. Read `stream_gaps` and the line `heartbeat` before you assess a difference.
 
-The Rust collector collects more symbols than the old system. It takes the universe from `exchangeInfo` continuously.
+The Rust collector takes the universe from `exchangeInfo` continuously. It takes new listings that the old system can miss.
 Thus a symbol that is only in `v2raw` is not an error.
+
+## Decisions of 2026-12-07
+
+| Topic | Decision |
+|---|---|
+| Universe | USDT contracts of the type `PERPETUAL` only. `contract_types` can add `TRADIFI_PERPETUAL`. |
+| Whale threshold | 25 000 USDT for all symbols, as in the old system. |
+| TLS to the database | None. `NoTls` and the guard for a remote host stay. |
+| Target machine | Shadow operation on the current development PC first, next to the Python collectors. |
 
 ## Open decisions
 
@@ -274,11 +283,9 @@ Michi decides these points. Until then the given default applies.
 
 | Topic | Default now | Alternative |
 |---|---|---|
-| Universe | USDT contracts of the types `PERPETUAL` and `TRADIFI_PERPETUAL` | `PERPETUAL` only (no stocks and commodities) |
-| Whale threshold | 100 000 USDT, BTCUSDT 1 000 000, ETHUSDT 500 000 | 25 000 USDT as in the old system, or a threshold per symbol from the volume |
-| TLS to the database | `NoTls`; a guard stops the start for a remote host unless `allow_plaintext_remote = true` | TLS, when the database is not on `127.0.0.1` |
 | REST budget in shadow operation | 1 800 weight per minute | a smaller budget, an own IP address, or throttle the Python collectors first |
 | TLS library | `ring` (builds without cmake and NASM, marked deprecated by rustls) | `aws-lc-rs` |
 | Certificates | Store of the operating system | fixed list in the program |
 | Candle intervals in the WebSocket | all 5 intervals | only 5m in the WebSocket, the rest through REST: less traffic |
 | Target database | open | schema `v2raw` in `cryptodata` or an own database |
+| Server for permanent operation | open | a server after the shadow operation |
