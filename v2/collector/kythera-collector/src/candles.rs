@@ -1,0 +1,338 @@
+//! Candle gap tracking and REST fill.
+//!
+//! The WebSocket streams deliver each closed candle. The reconciler finds
+//! all candles that did not arrive (first start, restart, reconnect, new
+//! listing) and loads them with REST `klines`.
+//!
+//! Invariants:
+//! - `HeadTracker` holds, per symbol and interval, the open time of the
+//!   newest candle up to which the stored series has no hole. It only
+//!   moves forward.
+//! - A WebSocket candle is stored only when it is the direct successor of
+//!   the head. All other candles come from REST, in ascending order. So the
+//!   newest stored candle of a series is always its head.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use futures_util::StreamExt;
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::binance::parse::parse_klines_rest;
+use crate::binance::rest::{Budget, RestClient, klines_weight};
+use crate::config::CandlesCfg;
+use crate::model::{Interval, Row, now_ms};
+use crate::stats::Stats;
+use crate::universe::Universe;
+
+/// Largest `limit` for one klines request. 499 gives the lowest request
+/// weight per candle (weight 2).
+pub const MAX_KLINES_LIMIT: u32 = 499;
+/// Upper bound of requests for one series in one reconciler pass.
+const MAX_PAGES_PER_PASS: u32 = 64;
+
+/// What a new closed candle means for the stored series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// Direct successor of the head: store it.
+    Extends,
+    /// At or before the head: already stored.
+    Known,
+    /// Later than the successor of the head, or no head yet: REST must fill.
+    Gap,
+}
+
+#[derive(Debug, Default)]
+pub struct HeadTracker {
+    heads: HashMap<String, HashMap<Interval, i64>>,
+}
+
+impl HeadTracker {
+    pub fn head(&self, symbol: &str, iv: Interval) -> Option<i64> {
+        self.heads.get(symbol)?.get(&iv).copied()
+    }
+
+    /// Classifies a closed candle and moves the head when it extends the series.
+    pub fn observe(&mut self, symbol: &str, iv: Interval, open_ms: i64) -> Observation {
+        match self.head(symbol, iv) {
+            Some(head) if open_ms <= head => Observation::Known,
+            Some(head) if open_ms == head + iv.ms() => {
+                self.advance(symbol, iv, open_ms);
+                Observation::Extends
+            }
+            _ => Observation::Gap,
+        }
+    }
+
+    /// Moves the head forward to `open_ms`. A lower value is ignored.
+    pub fn advance(&mut self, symbol: &str, iv: Interval, open_ms: i64) {
+        let per_symbol = match self.heads.get_mut(symbol) {
+            Some(m) => m,
+            None => self.heads.entry(symbol.to_owned()).or_default(),
+        };
+        let head = per_symbol.entry(iv).or_insert(open_ms);
+        if open_ms > *head {
+            *head = open_ms;
+        }
+    }
+}
+
+/// One REST request that closes (part of) a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchPlan {
+    pub start_ms: i64,
+    pub limit: u32,
+    /// Number of closed candles that are missing in total.
+    pub missing: i64,
+}
+
+/// Open time of the newest candle that is closed at `now_ms`.
+pub fn last_closed_open(now_ms: i64, iv_ms: i64) -> i64 {
+    now_ms.div_euclid(iv_ms) * iv_ms - iv_ms
+}
+
+/// Computes the next request for a series, or `None` when it is complete.
+///
+/// `head` is the newest stored candle without a hole before it. Without a
+/// head the fill starts `backfill_ms` before now, on the interval grid.
+pub fn plan_fetch(
+    head: Option<i64>,
+    now_ms: i64,
+    iv_ms: i64,
+    backfill_ms: i64,
+    max_limit: u32,
+) -> Option<FetchPlan> {
+    let last = last_closed_open(now_ms, iv_ms);
+    let start = match head {
+        Some(h) => h + iv_ms,
+        None => {
+            let from = now_ms - backfill_ms;
+            // Round up to the grid; at least the newest closed candle.
+            (from.div_euclid(iv_ms) * iv_ms + if from.rem_euclid(iv_ms) == 0 { 0 } else { iv_ms })
+                .min(last)
+        }
+    };
+    if start > last {
+        return None;
+    }
+    let missing = (last - start) / iv_ms + 1;
+    let limit = u32::try_from(missing).unwrap_or(u32::MAX).clamp(1, max_limit.max(1));
+    Some(FetchPlan {
+        start_ms: start,
+        limit,
+        missing,
+    })
+}
+
+pub type SharedHeads = Arc<Mutex<HeadTracker>>;
+
+fn lock(heads: &SharedHeads) -> std::sync::MutexGuard<'_, HeadTracker> {
+    // The guard is never held across an await point.
+    heads.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub struct CandleReconciler {
+    pub cfg: CandlesCfg,
+    pub rest: Arc<RestClient>,
+    pub heads: SharedHeads,
+    pub rows: mpsc::Sender<Row>,
+    pub universe: watch::Receiver<Arc<Universe>>,
+    pub stats: Arc<Stats>,
+}
+
+impl CandleReconciler {
+    pub async fn run(self, cancel: CancellationToken) {
+        let period = Duration::from_secs(self.cfg.reconcile_secs);
+        let intervals = self.cfg.parsed_intervals();
+        loop {
+            let universe = self.universe.borrow().clone();
+            let jobs = self.due_jobs(&universe, &intervals);
+            self.stats
+                .candle_keys_lagging
+                .store(jobs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            if !jobs.is_empty() {
+                tracing::debug!(series = jobs.len(), "candles: REST fill starts");
+                let work = futures_util::stream::iter(jobs)
+                    .for_each_concurrent(self.cfg.rest_concurrency, |(symbol, iv)| {
+                        let this = &self;
+                        async move {
+                            if let Err(e) = this.fill_series(&symbol, iv).await {
+                                tracing::warn!(symbol, tf = iv.code(), error = %format!("{e:#}"), "candles: REST fill failed");
+                            }
+                        }
+                    });
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = work => {}
+                }
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(period) => {}
+            }
+        }
+    }
+
+    fn grace_ms(&self) -> i64 {
+        i64::try_from(self.cfg.grace_secs).unwrap_or(0).saturating_mul(1000)
+    }
+
+    /// All series of the active universe that miss at least one closed candle.
+    fn due_jobs(&self, universe: &Universe, intervals: &[Interval]) -> Vec<(String, Interval)> {
+        let now = now_ms() - self.grace_ms();
+        let heads = lock(&self.heads);
+        let mut jobs = Vec::new();
+        // Short intervals first: they are the most time-critical.
+        for iv in intervals {
+            for symbol in &universe.active {
+                let plan = plan_fetch(
+                    heads.head(symbol, *iv),
+                    now,
+                    iv.ms(),
+                    self.cfg.backfill_ms(*iv),
+                    MAX_KLINES_LIMIT,
+                );
+                if plan.is_some() {
+                    jobs.push((symbol.clone(), *iv));
+                }
+            }
+        }
+        jobs
+    }
+
+    /// Loads all missing candles of one series, oldest first.
+    async fn fill_series(&self, symbol: &str, iv: Interval) -> Result<()> {
+        for _ in 0..MAX_PAGES_PER_PASS {
+            let head = lock(&self.heads).head(symbol, iv);
+            let Some(plan) = plan_fetch(
+                head,
+                now_ms(),
+                iv.ms(),
+                self.cfg.backfill_ms(iv),
+                MAX_KLINES_LIMIT,
+            ) else {
+                return Ok(());
+            };
+            let query = [
+                ("symbol", symbol.to_owned()),
+                ("interval", iv.code().to_owned()),
+                ("startTime", plan.start_ms.to_string()),
+                ("limit", plan.limit.to_string()),
+            ];
+            let body = self
+                .rest
+                .get("/fapi/v1/klines", &query, Budget::Weight(klines_weight(plan.limit)))
+                .await?;
+            let now = now_ms();
+            let candles = parse_klines_rest(symbol, iv, &body, now)?;
+            // Binance has no candle in the requested range (for example a
+            // symbol younger than the backfill depth returns later candles,
+            // an empty answer means there is nothing up to now).
+            let new_head = candles
+                .last()
+                .map_or_else(|| last_closed_open(now, iv.ms()), |c| c.open_ms);
+            for candle in candles {
+                if self.rows.send(Row::Candle(candle)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            lock(&self.heads).advance(symbol, iv, new_head);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M5: i64 = 300_000;
+
+    fn m5() -> Interval {
+        Interval::parse("5m").expect("interval")
+    }
+
+    /// Oracle: spec-anchored — requirement 2 (only closed candles). At
+    /// 12:07 the newest closed 5m candle opened at 12:00 (hand-computed).
+    #[test]
+    fn last_closed_open_is_one_interval_behind_the_running_candle() {
+        let t_1200 = 1_796_644_800_000_i64; // multiple of 5 minutes
+        assert_eq!(t_1200 % M5, 0);
+        assert_eq!(last_closed_open(t_1200 + 7 * 60_000, M5), t_1200);
+        // Exactly at 12:05:00.000 the candle of 12:00 is closed.
+        assert_eq!(last_closed_open(t_1200 + M5, M5), t_1200);
+        // At 12:04:59.999 it is not.
+        assert_eq!(last_closed_open(t_1200 + M5 - 1, M5), t_1200 - M5);
+    }
+
+    /// Oracle: spec-anchored — gap computation after an outage
+    /// (hand-computed: head 12:00, now 12:32 -> 12:05..12:25 = 5 candles).
+    #[test]
+    fn plan_fetch_counts_missing_candles_after_the_head() {
+        let t = 1_796_644_800_000_i64;
+        let plan = plan_fetch(Some(t), t + 32 * 60_000, M5, 0, 499).expect("gap");
+        assert_eq!(plan.start_ms, t + M5);
+        assert_eq!(plan.missing, 5);
+        assert_eq!(plan.limit, 5);
+    }
+
+    /// Oracle: spec-anchored — no request when nothing is missing.
+    #[test]
+    fn plan_fetch_is_none_when_the_series_is_complete() {
+        let t = 1_796_644_800_000_i64;
+        // Head 12:00, now 12:07: candle 12:05 is still open.
+        assert_eq!(plan_fetch(Some(t), t + 7 * 60_000, M5, 0, 499), None);
+        // Head ahead of the clock (clock skew) must not underflow.
+        assert_eq!(plan_fetch(Some(t + 10 * M5), t, M5, 0, 499), None);
+    }
+
+    /// Oracle: spec-anchored — a long gap is cut into pages of the maximum
+    /// limit; the total stays visible in `missing`.
+    #[test]
+    fn plan_fetch_limits_the_page_size() {
+        let t = 1_796_644_800_000_i64;
+        let plan = plan_fetch(Some(t), t + 1000 * M5 + 1, M5, 0, 499).expect("gap");
+        assert_eq!(plan.missing, 999);
+        assert_eq!(plan.limit, 499);
+    }
+
+    /// Oracle: spec-anchored — first start: fill from `now - backfill`,
+    /// rounded up to the grid (hand-computed: 1 hour = 12 candles).
+    #[test]
+    fn plan_fetch_first_fill_uses_backfill_depth() {
+        let t = 1_796_644_800_000_i64;
+        let now = t + 2 * 60_000; // 12:02
+        let plan = plan_fetch(None, now, M5, 3_600_000, 499).expect("first fill");
+        // now - 1h = 11:02 -> rounded up to 11:05; newest closed = 11:55.
+        assert_eq!(plan.start_ms, t - 55 * 60_000);
+        assert_eq!(plan.missing, 11);
+        // Zero backfill still loads the newest closed candle.
+        let plan = plan_fetch(None, now, M5, 0, 499).expect("first fill");
+        assert_eq!(plan.start_ms, t - M5);
+        assert_eq!(plan.missing, 1);
+    }
+
+    /// Oracle: spec-anchored — invariants in the module comment.
+    #[test]
+    fn head_tracker_accepts_only_the_direct_successor() {
+        let t = 1_796_644_800_000_i64;
+        let mut heads = HeadTracker::default();
+        // No head yet: the stream candle is not stored; REST fills first.
+        assert_eq!(heads.observe("BTCUSDT", m5(), t), Observation::Gap);
+        heads.advance("BTCUSDT", m5(), t);
+        assert_eq!(heads.observe("BTCUSDT", m5(), t), Observation::Known);
+        assert_eq!(heads.observe("BTCUSDT", m5(), t + M5), Observation::Extends);
+        assert_eq!(heads.head("BTCUSDT", m5()), Some(t + M5));
+        // A candle after a reconnect gap does not move the head.
+        assert_eq!(heads.observe("BTCUSDT", m5(), t + 4 * M5), Observation::Gap);
+        assert_eq!(heads.head("BTCUSDT", m5()), Some(t + M5));
+        // The head never moves backward.
+        heads.advance("BTCUSDT", m5(), t - M5);
+        assert_eq!(heads.head("BTCUSDT", m5()), Some(t + M5));
+        // Other symbols and intervals are independent.
+        assert_eq!(heads.head("ETHUSDT", m5()), None);
+    }
+}

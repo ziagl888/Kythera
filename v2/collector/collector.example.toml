@@ -1,0 +1,86 @@
+# Kythera V2 collector: example configuration.
+# Copy to collector.toml and start with: kythera-collector --config collector.toml
+# Each value below is the built-in default. The database URL is NOT set here:
+# it comes from the environment variable DATABASE_URL only.
+
+[binance]
+rest_base = "https://fapi.binance.com"
+ws_base = "wss://fstream.binance.com/market/stream"
+
+[universe]
+refresh_secs = 60
+quote_assets = ["USDT"]
+# PERPETUAL = crypto perpetuals, TRADIFI_PERPETUAL = stock/commodity perpetuals.
+contract_types = ["PERPETUAL", "TRADIFI_PERPETUAL"]
+ascii_only = false
+exclude = []
+include = []
+min_keep_ratio = 0.5
+
+[candles]
+enabled = true
+intervals = ["5m", "15m", "1h", "4h", "1d"]
+default_backfill_days = 7
+reconcile_secs = 30
+grace_secs = 20
+rest_concurrency = 4
+
+[candles.backfill_days]
+"5m" = 3
+"15m" = 7
+"1h" = 30
+"4h" = 90
+"1d" = 365
+
+[open_interest]
+enabled = true
+poll_offset_secs = 15
+backfill_days = 30
+overlap_points = 3
+concurrency = 4
+
+[funding]
+enabled = true
+premium_poll_secs = 60
+premium_store_secs = 300
+backfill_days = 30
+safety_fetch_secs = 1800
+info_refresh_secs = 600
+
+[liquidations]
+enabled = true
+idle_timeout_secs = 100
+
+[whales]
+enabled = true
+# One aggTrade is a whale trade when price * quantity >= threshold (USDT).
+default_threshold_usdt = 100000
+
+[whales.thresholds]
+BTCUSDT = 1000000
+ETHUSDT = 500000
+
+[websocket]
+max_streams_per_conn = 200
+subscribe_chunk = 50
+subscribe_interval_ms = 250
+ping_interval_secs = 30
+idle_timeout_secs = 60
+max_conn_age_secs = 82800
+backoff_min_ms = 1000
+backoff_max_ms = 60000
+
+[rest]
+weight_per_minute = 1800
+futures_data_per_5min = 900
+funding_per_5min = 300
+timeout_secs = 15
+max_retries = 3
+
+[db]
+batch_rows = 1000
+flush_ms = 1000
+queue_rows = 50000
+
+[health]
+heartbeat_secs = 60
