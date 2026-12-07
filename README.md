@@ -17,6 +17,11 @@ cargo run --release -p kythera-history -- sync   --root <data directory>
 cargo run --release -p kythera-history -- report --root <data directory>
 ```
 
+A sync of all symbols also writes `<data directory>/excluded_symbols.txt`: the USDT symbols of contract type `TRADIFI_PERPETUAL` from the public `exchangeInfo` (no API key).
+The file keeps the symbols that it held before, because delisted symbols leave `exchangeInfo`.
+If this step fails, the sync writes no completeness marker (`sync_complete.txt`, content `N symbols from YYYY-MM`).
+The end of the loaded data is not a delisting: the simulation keeps such a position at its last close and closes it with normal costs.
+
 The simulation does not model order book depth, minimum order sizes, margin calls or exchange outages.
 Research code uses `f64`. The slippage values are a setting of each strategy test, not a measurement.
 
