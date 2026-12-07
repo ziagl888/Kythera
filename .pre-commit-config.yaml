@@ -1,0 +1,6 @@
+# Secret scan before each commit. This repository is public.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.3
+    hooks:
+      - id: gitleaks

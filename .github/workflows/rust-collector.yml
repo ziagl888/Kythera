@@ -1,0 +1,79 @@
+name: Rust Collector
+
+# Quality gates of Kythera V2. The toolchain version comes from
+# rust-toolchain.toml, so CI and local builds use the same compiler, rustfmt
+# and clippy.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["v2"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-collector-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  gates:
+    name: fmt, clippy, test, deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The password belongs to a throwaway CI container; it is no secret.
+    env:
+      KYTHERA_TEST_DATABASE_URL: postgres://postgres:ci_throwaway@127.0.0.1:5432/postgres
+    services:
+      timescaledb:
+        image: timescale/timescaledb:2.26.3-pg17
+        env:
+          POSTGRES_PASSWORD: ci_throwaway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        # Without arguments rustup installs the toolchain and the components
+        # that rust-toolchain.toml names.
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny (pinned)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: cargo deny check
+        run: cargo deny --locked check
+
+      - name: cargo build --release
+        run: cargo build --locked --release
