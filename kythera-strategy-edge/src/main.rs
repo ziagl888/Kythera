@@ -277,6 +277,43 @@ fn check(root: &Path) -> Result<()> {
             with_spot(i)
         );
     }
+    let newest = coins
+        .iter()
+        .filter_map(|c| c.spot.last())
+        .map(|b| b.open_time)
+        .max();
+    let last = universe.months.len() - 1;
+    println!(
+        "  newest spot bar {}, last month: {} of {} with spot data",
+        newest.map_or_else(|| "none".into(), format_date),
+        with_spot(last),
+        universe.members[last].len()
+    );
+    // Same name must mean same asset and unit: median price gap of the legs.
+    for coin in &coins {
+        let mut gaps: Vec<f64> = coin
+            .spot
+            .iter()
+            .step_by(24)
+            .filter_map(|s| {
+                coin.perp
+                    .binary_search_by_key(&s.open_time, |p| p.open_time)
+                    .ok()
+                    .map(|i| (coin.perp[i].open / s.open - 1.0).abs())
+            })
+            .collect();
+        gaps.sort_by(f64::total_cmp);
+        let at = |q: usize| gaps.get(gaps.len() * q / 100).copied().unwrap_or(0.0);
+        if at(95) > 0.03 {
+            println!(
+                "  price gap {}: median {:.1} %, 95 % quantile {:.1} %, {} days",
+                coin.symbol,
+                100.0 * at(50),
+                100.0 * at(95),
+                gaps.len()
+            );
+        }
+    }
     let table = crowding::build(root, &crowd_universe(root)?, CROWD_START)?;
     let rows: usize = table.days.iter().map(Vec::len).sum();
     let signals = crowding::signals(&table);

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use kythera_backtest::market::DAY_MS;
-use kythera_backtest::{Bar, Funding};
+use kythera_backtest::{Bar, Costs, Funding};
 use kythera_history::Dataset;
 use kythera_history::read::{read_bars, read_funding};
 use kythera_history::time_util::date_ms;
@@ -100,14 +100,11 @@ struct Pair {
     notional: f64,
     spot_entry: f64,
     perp_entry: f64,
-    /// Per side, as a fraction of the traded value.
-    spot_cost: f64,
-    perp_cost: f64,
     /// Funding received less entry costs.
     accrued: f64,
     entry_time: i64,
-    /// The next hour closes both legs.
-    close_due: bool,
+    /// From this hour on, both legs close at the next common open.
+    due: Option<i64>,
     liquidated: bool,
 }
 
@@ -122,13 +119,14 @@ impl Pair {
         self.accrued + self.quantity * (spot - self.spot_entry) + perp_leg
     }
 
-    fn exit_cost(&self, spot: f64, perp: f64) -> f64 {
+    /// `spot_cost` and `perp_cost` are fractions of the traded value.
+    fn exit_cost(&self, spot: f64, perp: f64, spot_cost: f64, perp_cost: f64) -> f64 {
         let perp_side = if self.liquidated {
             0.0
         } else {
-            self.quantity * perp * self.perp_cost
+            self.quantity * perp * perp_cost
         };
-        self.quantity * spot * self.spot_cost + perp_side
+        self.quantity * spot * spot_cost + perp_side
     }
 }
 
@@ -146,6 +144,11 @@ pub struct Run {
     pub used: f64,
 }
 
+/// Fee and slippage of one side for an order at `time`.
+fn side(costs: &Costs, bars: &[Bar], time: i64) -> f64 {
+    (costs.fee + costs.slippage_for(daily_volume(bars, time - HOUR))) * costs.multiplier
+}
+
 /// Simulates the days in `[start, end)`.
 pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier: f64) -> Run {
     let index: BTreeMap<&str, usize> = coins
@@ -153,6 +156,13 @@ pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier
         .enumerate()
         .map(|(i, c)| (c.symbol.as_str(), i))
         .collect();
+    // The spot data ends where its newest bar ends, which can be before `end`.
+    let spot_end = coins
+        .iter()
+        .filter_map(|c| c.spot.last())
+        .map(|b| b.open_time + HOUR)
+        .max()
+        .map_or(end, |t| t.min(end));
     let perp_costs = costs(PERP_FEE, multiplier);
     let spot_costs = costs(SPOT_FEE, multiplier);
     let mut out = Run::default();
@@ -163,6 +173,33 @@ pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier
     let mut time = start;
     while time < end {
         let hour = time.rem_euclid(DAY_MS) / HOUR;
+        // Closes that are due fill at the open of this hour.
+        open.retain_mut(|p| {
+            let coin = &coins[p.coin];
+            if p.due.is_none_or(|d| time < d) {
+                return true;
+            }
+            let Some(spot) = at(&coin.spot, time) else {
+                return true;
+            };
+            let spot_cost = side(&spot_costs, &coin.spot, time);
+            if p.liquidated {
+                realized += p.value(spot.open, 0.0) - p.exit_cost(spot.open, 0.0, spot_cost, 0.0);
+                return false;
+            }
+            let Some(perp) = at(&coin.perp, time).map(|b| b.open) else {
+                return true;
+            };
+            if perp >= LIQUIDATE * p.perp_entry {
+                p.liquidated = true;
+                out.liquidations += 1;
+            }
+            let perp_cost = side(&perp_costs, &coin.perp, time);
+            realized +=
+                p.value(spot.open, perp) - p.exit_cost(spot.open, perp, spot_cost, perp_cost);
+            false
+        });
+
         // 00:00: decide with the funding before this instant.
         if hour == 0 {
             let members = universe
@@ -172,7 +209,7 @@ pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier
                 let coin = &coins[p.coin];
                 let member = members.contains(&coin.symbol);
                 if !member || annual_funding(&coin.funding, time) < LEAVE {
-                    p.close_due = true;
+                    p.due = Some(p.due.map_or(time + HOUR, |d| d.min(time + HOUR)));
                 }
             }
             let mut ranked: Vec<(usize, f64)> = members
@@ -184,31 +221,6 @@ pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier
             ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             waiting = ranked.into_iter().map(|(i, _)| (i, true)).collect();
         }
-
-        // Closes that are due fill at the open of this hour.
-        open.retain_mut(|p| {
-            let coin = &coins[p.coin];
-            if !p.close_due || time <= p.entry_time {
-                return true;
-            }
-            let Some(spot) = at(&coin.spot, time) else {
-                return true;
-            };
-            let perp = at(&coin.perp, time).map(|b| b.open);
-            if p.liquidated {
-                realized += p.value(spot.open, 0.0) - p.exit_cost(spot.open, 0.0);
-                return false;
-            }
-            let Some(perp) = perp else {
-                return true;
-            };
-            if perp >= LIQUIDATE * p.perp_entry {
-                p.liquidated = true;
-                out.liquidations += 1;
-            }
-            realized += p.value(spot.open, perp) - p.exit_cost(spot.open, perp);
-            false
-        });
 
         // New pairs fill at the open of the 01:00 bar.
         if hour == 1 {
@@ -229,22 +241,17 @@ pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier
                 };
                 let notional = capital / CAPITAL_PER_NOTIONAL;
                 let quantity = notional / spot.open;
-                let side = |c: &kythera_backtest::Costs, bars: &[Bar]| {
-                    (c.fee + c.slippage_for(daily_volume(bars, time - HOUR))) * c.multiplier
-                };
-                let spot_cost = side(&spot_costs, &coin.spot);
-                let perp_cost = side(&perp_costs, &coin.perp);
+                let spot_cost = side(&spot_costs, &coin.spot, time);
+                let perp_cost = side(&perp_costs, &coin.perp, time);
                 open.push(Pair {
                     coin: i,
                     quantity,
                     notional,
                     spot_entry: spot.open,
                     perp_entry: perp.open,
-                    spot_cost,
-                    perp_cost,
                     accrued: -(quantity * spot.open * spot_cost + quantity * perp.open * perp_cost),
                     entry_time: time,
-                    close_due: false,
+                    due: None,
                     liquidated: false,
                 });
                 out.trades += 1;
@@ -273,20 +280,23 @@ pub fn run(coins: &[Coin], universe: &Universe, start: i64, end: i64, multiplier
                 if let Some(bar) = at(&coin.perp, time) {
                     if bar.high >= LIQUIDATE * p.perp_entry {
                         p.liquidated = true;
-                        p.close_due = true;
+                        p.due = Some(time + HOUR);
                         out.liquidations += 1;
-                    } else if bar.high >= WARN * p.perp_entry && !p.close_due {
-                        p.close_due = true;
+                    } else if bar.high >= WARN * p.perp_entry && p.due.is_none() {
+                        p.due = Some(time + HOUR);
                         out.stops += 1;
                     }
                 }
             }
             let perp_dead = !p.liquidated && dead(&coin.perp, time, end);
-            if perp_dead || dead(&coin.spot, time, end) {
+            if perp_dead || dead(&coin.spot, time, spot_end) {
                 let spot = last_at(&coin.spot, time).map_or(p.spot_entry, |b| b.close);
                 let perp = last_at(&coin.perp, time).map_or(p.perp_entry, |b| b.close);
-                let penalty = 0.05 * multiplier * p.notional;
-                realized += p.value(spot, perp) - p.exit_cost(spot, perp) - penalty;
+                let penalty = 0.05 * p.notional;
+                let spot_cost = side(&spot_costs, &coin.spot, time);
+                let perp_cost = side(&perp_costs, &coin.perp, time);
+                realized +=
+                    p.value(spot, perp) - p.exit_cost(spot, perp, spot_cost, perp_cost) - penalty;
                 out.delisted += 1;
                 return false;
             }

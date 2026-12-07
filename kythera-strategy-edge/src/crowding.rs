@@ -61,7 +61,8 @@ pub fn signal(rows: &[Metric], funding: &[Funding], time: i64) -> Option<Side> {
     let rise = interest_at(rows, time)? / interest_at(rows, time - 3 * DAY_MS)? - 1.0;
     let from = funding.partition_point(|f| f.time < time - 3 * DAY_MS);
     let to = funding.partition_point(|f| f.time < time);
-    if rise < OI_RISE || from == to {
+    // No funding record counts as 0.
+    if rise < OI_RISE {
         return None;
     }
     let paid: f64 = funding[from..to].iter().map(|f| f.rate).sum();

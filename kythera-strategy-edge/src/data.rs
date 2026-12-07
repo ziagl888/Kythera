@@ -42,7 +42,8 @@ pub fn costs(fee: f64, multiplier: f64) -> Costs {
         ],
         slippage_floor: 0.005,
         liquidity_window_ms: 7 * DAY_MS,
-        delist_penalty: 0.05,
+        // The doubled run doubles fees and slippage, not this penalty.
+        delist_penalty: 0.05 / multiplier,
         multiplier,
     }
 }
@@ -183,13 +184,27 @@ pub fn spot_files(root: &Path, universe: &Universe) -> Result<Vec<(String, PathB
             }
         }
     }
-    Ok(wanted
-        .into_iter()
-        .map(|(s, m)| {
-            let key = format!("data/spot/monthly/klines/{s}/1h/{s}-1h-{m}.zip");
-            (key, spot_dir(root, &s))
-        })
-        .collect())
+    let last = format_date(end - DAY_MS)[..7].to_owned();
+    let mut out = Vec::new();
+    for (s, m) in wanted {
+        out.push((
+            format!("data/spot/monthly/klines/{s}/1h/{s}-1h-{m}.zip"),
+            spot_dir(root, &s),
+        ));
+        // The archive may not have the monthly file of the last month yet.
+        if m == last {
+            let mut day = date_ms(&format!("{last}-01"))?;
+            while day < end {
+                let date = format_date(day);
+                out.push((
+                    format!("data/spot/daily/klines/{s}/1h/{s}-1h-{date}.zip"),
+                    spot_dir(root, &s),
+                ));
+                day += DAY_MS;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Daily metrics files of each membership month and the 40 days before.
