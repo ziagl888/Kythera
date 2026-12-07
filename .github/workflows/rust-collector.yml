@@ -33,6 +33,21 @@ jobs:
     name: fmt, clippy, test, deny
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The password belongs to a throwaway CI container; it is no secret.
+    env:
+      KYTHERA_TEST_DATABASE_URL: postgres://postgres:ci_throwaway@127.0.0.1:5432/postgres
+    services:
+      timescaledb:
+        image: timescale/timescaledb:2.26.3-pg17
+        env:
+          POSTGRES_PASSWORD: ci_throwaway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     defaults:
       run:
         working-directory: v2/collector
