@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kythera-collector"]
+members = ["kythera-backtest", "kythera-collector", "kythera-history"]
 
 [workspace.package]
 edition = "2024"
