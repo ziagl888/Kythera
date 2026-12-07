@@ -26,7 +26,7 @@ The study saw data from about 2025-07 to 2026-07, for symbols that were active a
 | Portfolio | Long the lowest decile, short the highest decile. Each leg 50 % of equity, equal weights. Gross 100 %, no leverage |
 | Holding | One week. No stop, no target |
 | Fill | Open of the 15m candle at 00:15 UTC. No candle within 24 h: no new position |
-| Delisting | No candle within 24 h after the exit time: close at the last close, with 5 % penalty |
+| Delisting | No candle within 24 h after the exit time: close at the last close. Cost: fee, slippage and 5 % penalty |
 
 ## Costs
 
@@ -52,7 +52,7 @@ Costs apply to the traded notional only. A position that stays does not pay agai
 | 2025-07-01 and later | Development and control. Already seen by the study. |
 | 2020-01-01 to 2025-06-30 | Evaluation, exactly one run |
 
-The evaluation starts with the first week that has a position. The last decision is 2025-06-23, the last exit 2025-06-30.
+The data starts on 2020-01-01. The evaluation starts with the first week that has a position. The last decision is 2025-06-23, the last exit 2025-06-30.
 A later week without a position counts with a return of 0.
 
 ## Success criterion

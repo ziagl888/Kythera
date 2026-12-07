@@ -12,7 +12,7 @@ use kythera_backtest::report::{max_drawdown, mean_without_best, net_returns, sta
 use kythera_backtest::{Market, Outcome, Week, run};
 use kythera_history::read::load_market;
 use kythera_history::time_util::{date_ms, format_date, mondays, year};
-use kythera_history::{Dataset, local_symbols};
+use kythera_history::{Dataset, SYNC_STATUS, local_symbols};
 use kythera_strategy_skew::{SkewRank, sim_config, study};
 
 const USAGE: &str = "\
@@ -359,6 +359,9 @@ fn evaluate(args: &Args) -> Result<()> {
     let marker = args.root.join("skew_evaluation.done");
     if marker.exists() {
         bail!("the evaluation ran already: {}", marker.display());
+    }
+    if !args.root.join(SYNC_STATUS).exists() {
+        bail!("no complete sync of this data root: run `kythera-history sync` first");
     }
     let from = date_ms("2020-01-01")?;
     // Decisions up to 2025-06-23, exit on 2025-06-30.
