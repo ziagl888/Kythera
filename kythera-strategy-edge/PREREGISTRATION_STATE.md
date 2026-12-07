@@ -123,9 +123,12 @@ Only a target that passes Run 1 goes to Run 2. A target that fails Run 1 stops.
 |---|---|
 | Test days | 2026-12-08 to 2027-11-23 |
 | Evaluation | One time, from December 2027 on |
-| Points | 1, 2 and 4 as above. Point 3 becomes: better in at least 3 of the 4 quarters |
+| Points | 1, 2 and 4 as above. Point 3 becomes: better in at least 3 of 4 blocks of 3 months |
+| Blocks | They start on 2026-12-08, 2027-03-01, 2027-06-01 and 2027-09-01 |
 
 Run 2 uses the same universe rule, inputs, models and quarterly fit.
+It stops before the evaluation if a member has no prices or funding up to the end of its month.
+A real delisting is not a reason to stop. It also stops if more than 5 % of the test days lack an input.
 
 A pass is not a permission to trade. The owner decides the next step.
 If a point does not hold, the result is "failed". Do not tune and run again on the same months.
