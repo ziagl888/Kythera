@@ -20,6 +20,17 @@ It verifies each file against its SHA-256 checksum and skips verified files.
 report writes <DIR>/reports/gaps.csv.
 ";
 
+/// `YYYY-MM`; the month filter compares text, so the shape matters.
+fn is_month(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 7
+        && b[4] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || c.is_ascii_digit())
+        && ("01"..="12").contains(&&text[5..])
+}
+
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
@@ -35,7 +46,12 @@ async fn main() -> Result<ExitCode> {
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--root" => options.root = value()?.into(),
-            "--from" => options.from_month = value()?,
+            "--from" => {
+                options.from_month = value()?;
+                if !is_month(&options.from_month) {
+                    bail!("--from needs YYYY-MM");
+                }
+            }
             "--symbols" => options.symbols = value()?.split(',').map(str::to_owned).collect(),
             "--jobs" => options.jobs = value()?.parse()?,
             _ => bail!("unknown argument {arg}\n{USAGE}"),
@@ -50,11 +66,14 @@ async fn main() -> Result<ExitCode> {
             // Only a sync over all symbols can state that the data is complete.
             let full = options.symbols.is_empty();
             let status = options.root.join(SYNC_STATUS);
-            if full {
-                let _ = std::fs::remove_file(&status);
+            if full
+                && let Err(e) = std::fs::remove_file(&status)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e).context("cannot remove the old completeness marker");
             }
             let s = sync(&options).await?;
-            if full && s.failed.is_empty() {
+            if full && s.failed.is_empty() && s.downloaded + s.present > 0 {
                 std::fs::write(
                     &status,
                     format!("{} symbols from {}\n", s.symbols, options.from_month),

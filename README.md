@@ -10,7 +10,7 @@ The first module is the data collector.
 | `kythera-history` | Mirrors the public archive `data.binance.vision`: 15m candles, 1h candles, funding rates, delisted symbols included. It checks each file against its SHA-256 checksum. |
 | `kythera-backtest` | `Strategy` interface and portfolio simulation. A strategy sees closed candles only. Orders fill at a later open. Fees, slippage, funding and delisting are included. |
 
-Download and gap report (about 3 GB):
+Download and gap report (estimate: 3 GB from 2020):
 
 ```text
 cargo run --release -p kythera-history -- sync   --root <data directory>

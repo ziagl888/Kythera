@@ -147,6 +147,10 @@ fn matches(path: &Path, checksum_path: &Path) -> bool {
 /// Returns `true` when the file was downloaded, `false` when it was there.
 async fn fetch_file(client: &Client, key: &str, dir: &Path) -> Result<bool> {
     let name = key.rsplit('/').next().context("key without a name")?;
+    // On Windows these characters could leave the symbol directory.
+    if name.contains(['\\', ':']) || name.contains("..") {
+        bail!("unsafe file name: {name}");
+    }
     let path = dir.join(name);
     let checksum_path = dir.join(format!("{name}.CHECKSUM"));
     {
