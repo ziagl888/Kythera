@@ -7,6 +7,8 @@
 use crate::engine::Costs;
 use crate::market::{DAY_MS, Market};
 
+const RELISTING_GAP_MS: i64 = 7 * DAY_MS;
+
 /// Direction of a position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -72,7 +74,15 @@ pub fn simulate_trade(
     let limit = entry.open_time + bracket.max_hold_ms;
 
     let mut exit = None;
+    let mut penalty = 0.0;
     for (i, bar) in bars.iter().enumerate().skip(first) {
+        // A symbol that returns after a long pause was delisted in between.
+        if i > first && bar.open_time - bars[i - 1].open_time >= RELISTING_GAP_MS {
+            let last = &bars[i - 1];
+            exit = Some((last.close, last.open_time + market.bar_ms()));
+            penalty = costs.delist_penalty;
+            break;
+        }
         if bar.open_time >= limit {
             exit = Some((bar.open, bar.open_time));
             break;
@@ -96,7 +106,6 @@ pub fn simulate_trade(
         }
     }
 
-    let mut penalty = 0.0;
     let mut open_at_end = false;
     let (price, exit_time) = match exit {
         Some(x) => x,
@@ -222,6 +231,36 @@ mod tests {
         let t = run(&bars, Side::Long, None);
         assert!(close_to(t.net, 0.04));
         assert!(!t.open_at_end);
+    }
+
+    #[test]
+    fn a_long_pause_is_a_delisting() {
+        let mut m = market(&[(100.0, 101.0, 99.0, 100.0)]);
+        let mut bars = m.view(i64::MAX).symbol(0).bars.to_vec();
+        bars.push(Bar {
+            open_time: 30 * DAY_MS,
+            ..bars[0]
+        });
+        m = Market::new(
+            HOUR_MS,
+            vec![Series {
+                symbol: "A".into(),
+                bars,
+                funding: Vec::new(),
+            }],
+        );
+        let costs = Costs {
+            delist_penalty: 0.05,
+            ..free()
+        };
+        let bracket = Bracket {
+            stop_atr: 2.0,
+            target_atr: None,
+            max_hold_ms: 60 * DAY_MS,
+        };
+        let t = simulate_trade(&m, 0, 0, 5.0, Side::Long, bracket, &costs, 0.0).unwrap();
+        assert!(close_to(t.net, -0.05));
+        assert_eq!(t.exit_time, HOUR_MS);
     }
 
     #[test]

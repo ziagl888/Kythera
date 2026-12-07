@@ -145,6 +145,7 @@ impl Random {
 /// Moves the signals of each window by one common offset and gives each one a
 /// random universe symbol. Direction and exit stay.
 fn shuffled(
+    by_volume: bool,
     rows: &[Row],
     windows: &[Window],
     signals: &[Signal],
@@ -170,7 +171,13 @@ fn shuffled(
                 out.push(Signal {
                     row,
                     kind: s.kind,
-                    priority: random.below(1_000_000) as f64,
+                    // The same order as in the real run: rules by quote
+                    // volume, the model by its prediction.
+                    priority: if by_volume {
+                        rows[row].volume
+                    } else {
+                        s.priority
+                    },
                 });
             }
         }
@@ -178,35 +185,46 @@ fn shuffled(
     out
 }
 
-/// One-sided p value of the total return against shuffled signals.
+/// One-sided p value of the total return against shuffled signals, and the
+/// mean number of trades of the shuffled runs.
 pub fn chance(
+    by_volume: bool,
     table: &Table,
     windows: &[Window],
     signals: &[Signal],
     real: f64,
     runs: usize,
-) -> f64 {
+) -> (f64, f64) {
     let (Some(first), Some(last)) = (windows.first(), windows.last()) else {
-        return 1.0;
+        return (1.0, 0.0);
     };
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
-    let at_least: usize = std::thread::scope(|scope| {
+    let (at_least, trades) = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|t| {
                 scope.spawn(move || {
-                    (t..runs)
-                        .step_by(threads)
-                        .filter(|&i| {
-                            let mut random = Random(0x4B59_5448_4552_4100 + i as u64 * 1_000_003);
-                            let moved = shuffled(&table.rows, windows, signals, &mut random);
-                            let steps = by_step(&table.rows, &moved, first.test, last.end);
-                            run(table, &steps, first.test, last.end, false).total() >= real
-                        })
-                        .count()
+                    let mut at_least = 0;
+                    let mut trades = 0;
+                    for i in (t..runs).step_by(threads) {
+                        let mut random = Random(0x4B59_5448_4552_4100 + i as u64 * 1_000_003);
+                        let moved = shuffled(by_volume, &table.rows, windows, signals, &mut random);
+                        let steps = by_step(&table.rows, &moved, first.test, last.end);
+                        let result = run(table, &steps, first.test, last.end, false);
+                        at_least += usize::from(result.total() >= real);
+                        trades += result.trades;
+                    }
+                    (at_least, trades)
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or(runs)).sum()
+        // A failed thread counts against the strategy.
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or((runs, 0)))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     });
-    (1 + at_least) as f64 / (1 + runs) as f64
+    (
+        (1 + at_least) as f64 / (1 + runs) as f64,
+        trades as f64 / runs.max(1) as f64,
+    )
 }

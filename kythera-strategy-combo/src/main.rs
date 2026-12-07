@@ -122,9 +122,9 @@ fn report(table: &Table, windows: &[Window], evaluate: bool) -> Result<(String, 
     )?;
     writeln!(
         text,
-        "| Procedure | Total | Doubled costs | Positive windows | Max drawdown | 2026 | Trades | Long | Short | p | Passed |"
+        "| Procedure | Total | Doubled costs | Positive windows | Max drawdown | 2026 | Trades | Trades by chance | Long | Short | p | Passed |"
     )?;
-    writeln!(text, "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|")?;
+    writeln!(text, "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|")?;
     let percent = |x: f64| format!("{:+.1} %", 100.0 * x);
     let year_start = date_ms("2026-01-01")?;
     let mut details = String::new();
@@ -144,7 +144,14 @@ fn report(table: &Table, windows: &[Window], evaluate: bool) -> Result<(String, 
         let year = (last.end > year_start).then(|| at(last.end) / at(year_start) - 1.0);
         let drawdown = result.max_drawdown();
         eprintln!("chance test for {title}");
-        let value = portfolio::chance(table, windows, &p.signals, result.total(), CHANCE_RUNS);
+        let (value, random_trades) = portfolio::chance(
+            *title != PROCEDURES[4],
+            table,
+            windows,
+            &p.signals,
+            result.total(),
+            CHANCE_RUNS,
+        );
         let passed = result.total() > 0.0
             && positive >= 12
             && drawdown < 0.25
@@ -153,7 +160,7 @@ fn report(table: &Table, windows: &[Window], evaluate: bool) -> Result<(String, 
             && value < 0.01;
         writeln!(
             text,
-            "| {title} | {} | {} | {positive}/{} | {:.1} % | {} | {} | {} | {} | {value:.4} | {} |",
+            "| {title} | {} | {} | {positive}/{} | {:.1} % | {} | {} | {random_trades:.0} | {} | {} | {value:.4} | {} |",
             percent(result.total()),
             percent(stressed.total()),
             windows.len(),
