@@ -238,6 +238,25 @@ The test shows three facts about Binance:
 
 The test does not cover the reconciler for all candles. The small budget was sufficient for 1 449 of 3 860 series.
 
+## Smoke run of 2026-12-07
+
+The run lasted 45 minutes against a throwaway TimescaleDB database. Candle depth: default. Open interest and funding: 1 day.
+Budgets: weight 900 per minute, 300 OI requests and 200 funding requests per 5 minutes. `max_conn_age_secs` was 900 to force reconnects.
+It used the commit `7f6ac31`. A second run of 6 minutes used the code with the fixes of the second review.
+
+| Measurement | Result |
+|---|---|
+| Universe | 522 symbols |
+| Candle series | 2 610 of 2 610 complete, 0 holes |
+| Candles, open interest, funding rows | 1 646 414, 155 589, 2 934 |
+| Liquidations, whale trades | 3 080, 26 422 (0 below 25 000 USDT) |
+| Reconnects, `stream_gaps` rows | 55, 55 |
+| REST requests, errors, answers with 429 | 7 415, 2, 0 |
+| Lost rows, database errors, parser errors | 0, 0, 0 |
+
+The second run read the stored series heads at the start. The WebSocket candles continued all series without a REST fill.
+It had 0 reconnects and ended with exit code 0. The Python collectors logged no new answer 429 in the first run.
+
 ## Limits
 
 - **Liquidations are a sample.** Binance sends at most one event per symbol and second. The column `is_sampled` is always `true`. Sums from this table are too small.
@@ -289,7 +308,7 @@ Michi decides these points. Until then the given default applies.
 
 | Topic | Default now | Alternative |
 |---|---|---|
-| REST budget in shadow operation | 1 800 weight per minute | a smaller budget, an own IP address, or throttle the Python collectors first |
+| REST budget in shadow operation | 1 800 weight per minute, 900 OI requests per 5 minutes. OI needs 522, the Python collector uses approximately 540, Binance permits 1 000 | a smaller budget, an own IP address, or throttle the Python collectors first |
 | TLS library | `ring` (builds without cmake and NASM, marked deprecated by rustls) | `aws-lc-rs` |
 | Certificates | Store of the operating system | fixed list in the program |
 | Candle intervals in the WebSocket | all 5 intervals | only 5m in the WebSocket, the rest through REST: less traffic |
