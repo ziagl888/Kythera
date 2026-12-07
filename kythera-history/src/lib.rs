@@ -16,6 +16,9 @@ pub mod time_util;
 
 use std::path::{Path, PathBuf};
 
+/// Written below the data root after a full sync without a failed file.
+pub const SYNC_STATUS: &str = "sync_complete.txt";
+
 /// One kind of archive data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dataset {
