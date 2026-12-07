@@ -2,11 +2,13 @@
 //!
 //! `kythera-strategy-combo <data root>` runs the development mode on data
 //! before 2022-07-01. `--evaluate` runs the one evaluation.
+//! `--sweep` and `--sweep-forward` run `PREREGISTRATION_SWEEP.md`.
 
 mod data;
 mod indicators;
 mod portfolio;
 mod search;
+mod sweep;
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -196,7 +198,13 @@ fn main() -> Result<()> {
     let (root, evaluate) = match args.as_slice() {
         [root] => (PathBuf::from(root), false),
         [root, flag] if flag == "--evaluate" => (PathBuf::from(root), true),
-        _ => bail!("usage: kythera-strategy-combo <data root> [--evaluate]"),
+        [root, flag] if flag == "--sweep" => return sweep::main(&PathBuf::from(root), false),
+        [root, flag] if flag == "--sweep-forward" => {
+            return sweep::main(&PathBuf::from(root), true);
+        }
+        _ => bail!(
+            "usage: kythera-strategy-combo <data root> [--evaluate | --sweep | --sweep-forward]"
+        ),
     };
     let marker = root.join(MARKER);
     if evaluate && marker.exists() {

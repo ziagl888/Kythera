@@ -10,7 +10,7 @@ use kythera_history::read::{load_market, read_bars};
 use kythera_history::time_util::date_ms;
 use kythera_history::{Dataset, is_usdt_perpetual, local_symbols};
 
-use crate::indicators::{FEATURES, Flags, H4, H4_MS, atr, ema, points, true_range};
+use crate::indicators::{FEATURES, Flags, H4, H4_MS, atr, ema, points, sweeps, true_range};
 
 const UNIVERSE: usize = 30;
 const NOT_COINS: [&str; 9] = [
@@ -71,6 +71,8 @@ pub struct Row {
     pub volume: f64,
     pub long: Flags,
     pub short: Flags,
+    /// Recent liquidity sweep for a long and for a short.
+    pub swept: [bool; 2],
     /// State of R0 (always 0), R1, R2 and R3.
     pub regime: [u8; 4],
     pub features: [f32; ROW_FEATURES],
@@ -419,6 +421,7 @@ pub fn build(root: &Path, end: i64) -> Result<Table> {
     let per_symbol = |id: usize| -> Vec<Row> {
         let s = view.symbol(id);
         let mut out = Vec::new();
+        let swept = sweeps(&h4[id]);
         for p in points(&h4[id], s.funding) {
             let time = h4[id][p.index].close_time;
             // A signal needs a following bar to fill.
@@ -448,6 +451,7 @@ pub fn build(root: &Path, end: i64) -> Result<Table> {
                 volume,
                 long: p.long,
                 short: p.short,
+                swept: swept[p.index],
                 regime: [0, a, b, c],
                 features,
                 trades,
