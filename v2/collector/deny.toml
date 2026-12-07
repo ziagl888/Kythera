@@ -1,0 +1,44 @@
+# cargo-deny configuration for the Kythera V2 collector.
+# Run: cargo deny check
+
+[graph]
+# The collector runs on Windows (development) and Linux (server, CI).
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
+all-features = false
+
+[advisories]
+# Every RustSec advisory fails the check. An exception needs an entry in
+# `ignore` with the advisory id and the reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licenses only. A new license needs a deliberate entry here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    # Unicode data tables in the icu_* crates (URL parsing).
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# A second version of a crate fails the check. Each exception below is a
+# version that an upstream crate still needs; remove it when upstream moves.
+multiple-versions = "deny"
+wildcards = "deny"
+skip = [
+    { crate = "getrandom@0.2", reason = "ring 0.17 needs it; the other crates use 0.4" },
+    { crate = "syn@2", reason = "proc macros of tracing, zerocopy and windows-core are not on syn 3 yet" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
