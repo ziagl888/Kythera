@@ -585,6 +585,27 @@ mod tests {
             .expect("cancelled");
     }
 
+    /// Oracle: spec-anchored — AK37: a stop signal ends the run cleanly. At
+    /// the signal the tasks and the writer end too, and they can be ready in
+    /// the same instant as the signal. The choice among ready branches is
+    /// random, so the case runs 200 times.
+    #[tokio::test]
+    async fn tasks_that_end_at_the_stop_are_not_a_failure() {
+        for _ in 0..200 {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let mut tasks: JoinSet<&'static str> = JoinSet::new();
+            tasks.spawn(async { "candles" });
+            let mut writer = tokio::spawn(async { Ok(()) });
+            while !writer.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let (outcome, writer_end) = wait_for_end(&cancel, None, &mut tasks, &mut writer).await;
+            outcome.expect("a clean stop");
+            assert!(writer_end.is_none_or(|r| r.is_ok()));
+        }
+    }
+
     /// Oracle: spec-anchored — AK44: after the writer gave up rows, the
     /// process ends. The other tasks keep running here, as the collectors
     /// do when the row queue is closed.
