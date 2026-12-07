@@ -59,6 +59,8 @@ fn parse_klines(text: &str, bar_ms: i64, out: &mut Vec<Bar>) -> Result<()> {
         let bar = Bar {
             open_time: f[0].parse()?,
             open: f[1].parse()?,
+            high: f[2].parse()?,
+            low: f[3].parse()?,
             close: f[4].parse()?,
             volume: f[5].parse()?,
         };
@@ -67,7 +69,7 @@ fn parse_klines(text: &str, bar_ms: i64, out: &mut Vec<Bar>) -> Result<()> {
         if bar.open_time % bar_ms != 0 {
             bail!("kline off the time grid: {line}");
         }
-        if bar.volume > 0.0 && bar.open > 0.0 && bar.close > 0.0 {
+        if bar.volume > 0.0 && bar.open > 0.0 && bar.close > 0.0 && bar.low > 0.0 {
             out.push(bar);
         }
     }

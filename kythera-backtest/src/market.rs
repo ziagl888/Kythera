@@ -11,6 +11,8 @@ pub struct Bar {
     /// Milliseconds since the Unix epoch, UTC.
     pub open_time: i64,
     pub open: f64,
+    pub high: f64,
+    pub low: f64,
     pub close: f64,
     /// Volume in the base asset.
     pub volume: f64,
@@ -149,6 +151,8 @@ mod tests {
         Bar {
             open_time,
             open: 1.0,
+            high: 1.0,
+            low: 1.0,
             close: 1.0,
             volume: 1.0,
         }

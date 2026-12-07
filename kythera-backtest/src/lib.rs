@@ -10,9 +10,11 @@
 pub mod engine;
 pub mod market;
 pub mod report;
+pub mod trade;
 
 pub use engine::{Costs, Outcome, SimConfig, Week, run};
 pub use market::{Bar, Funding, Market, Series, SymbolView, View};
+pub use trade::{Bracket, Side, Trade, simulate_trade};
 
 /// Wanted position of one symbol as a fraction of equity. Negative is short.
 #[derive(Debug, Clone, Copy, PartialEq)]

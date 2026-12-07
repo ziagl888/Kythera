@@ -475,6 +475,8 @@ mod tests {
                 .map(|i| Bar {
                     open_time: i * STEP,
                     open: price(i),
+                    high: price(i),
+                    low: price(i),
                     close: price(i),
                     volume: 1_000.0,
                 })
