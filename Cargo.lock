@@ -769,6 +769,7 @@ dependencies = [
  "kythera-backtest",
  "reqwest",
  "rustls",
+ "serde_json",
  "sha2",
  "time",
  "tokio",

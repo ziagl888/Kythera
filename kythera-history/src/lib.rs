@@ -7,8 +7,11 @@
 //! ```text
 //! klines/<interval>/<SYMBOL>/<SYMBOL>-<interval>-<YYYY-MM>.zip(.CHECKSUM)
 //! funding/<SYMBOL>/<SYMBOL>-fundingRate-<YYYY-MM>.zip(.CHECKSUM)
+//! excluded_symbols.txt
+//! sync_complete.txt
 //! ```
 
+pub mod exclusions;
 pub mod read;
 pub mod report;
 pub mod sync;
@@ -17,7 +20,33 @@ pub mod time_util;
 use std::path::{Path, PathBuf};
 
 /// Written below the data root after a full sync without a failed file.
+/// Its content is `N symbols from YYYY-MM`.
 pub const SYNC_STATUS: &str = "sync_complete.txt";
+
+/// Content of the completeness marker.
+pub fn sync_status_text(symbols: usize, from_month: &str) -> String {
+    format!("{symbols} symbols from {from_month}\n")
+}
+
+/// First month of the full sync that wrote the completeness marker `text`.
+/// `None` when the text does not have the form `N symbols from YYYY-MM`.
+pub fn sync_from_month(text: &str) -> Option<&str> {
+    let (count, month) = text.trim().split_once(" symbols from ")?;
+    (!count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) && is_month(month))
+        .then_some(month)
+}
+
+/// `YYYY-MM` with a month from 01 to 12. Months of this shape compare
+/// correctly as text.
+pub fn is_month(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() == 7
+        && b[4] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || c.is_ascii_digit())
+        && ("01"..="12").contains(&&text[5..])
+}
 
 /// One kind of archive data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,5 +128,30 @@ mod tests {
         assert!(!is_usdt_perpetual("BTCBUSD"));
         assert!(!is_usdt_perpetual("../xUSDT"));
         assert!(!is_usdt_perpetual("USDT"));
+    }
+
+    #[test]
+    fn the_marker_gives_its_first_month() {
+        assert_eq!(
+            sync_from_month("712 symbols from 2020-01\n"),
+            Some("2020-01")
+        );
+        assert_eq!(
+            sync_from_month(&sync_status_text(5, "2019-12")),
+            Some("2019-12")
+        );
+        assert_eq!(sync_from_month("712 symbols from 2020-13"), None);
+        assert_eq!(sync_from_month("symbols from 2020-01"), None);
+        assert_eq!(sync_from_month("x symbols from 2020-01"), None);
+        assert_eq!(sync_from_month("712 symbols from 2020-01 extra"), None);
+        assert_eq!(sync_from_month(""), None);
+    }
+
+    #[test]
+    fn months_need_the_full_shape() {
+        assert!(is_month("2020-01"));
+        assert!(!is_month("2020-1"));
+        assert!(!is_month("2020-00"));
+        assert!(!is_month("20a0-01"));
     }
 }

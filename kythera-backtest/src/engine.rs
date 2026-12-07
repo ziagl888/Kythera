@@ -2,8 +2,9 @@
 //!
 //! At each decision time the strategy sees the closed bars. The orders fill at
 //! the open of a later bar. Fees and slippage apply to the traded notional,
-//! funding to the held position. A symbol that stops trading is closed at its
-//! last close with an extra penalty.
+//! funding to the held position. A symbol that stops trading while other data
+//! continues is closed at its last close with an extra penalty. The end of the
+//! loaded data is not a delisting: such a position stays at its last close.
 
 use std::collections::BTreeMap;
 
@@ -41,7 +42,8 @@ pub struct SimConfig {
     pub initial_equity: f64,
     /// Delay between the decision time and the fill.
     pub exec_delay_ms: i64,
-    /// A symbol without a bar for this long after the fill time is dead.
+    /// A symbol without a bar for this long after the fill time is dead,
+    /// if the loaded data reaches that far.
     pub max_fill_wait_ms: i64,
     pub costs: Costs,
 }
@@ -160,7 +162,9 @@ fn daily_quote_volume(market: &Market, id: usize, time: i64, window: i64) -> f64
 
 /// Books price changes and funding of all positions over `(from, to]`.
 ///
-/// A position whose symbol stops trading is closed on the way.
+/// A position whose symbol stops trading is closed on the way. When the
+/// loaded data ends before the fill wait after `to` is over, a symbol that
+/// traded until near that end is not dead: it keeps its last close.
 #[allow(clippy::too_many_arguments)]
 fn hold(
     market: &Market,
@@ -196,16 +200,33 @@ fn hold(
                 },
                 None => {
                     let i = s.bars.partition_point(|b| b.open_time < to);
-                    let (end, price) = i.checked_sub(1).map_or((from, pos.price), |i| {
-                        let b = s.bars[i];
-                        ((b.open_time + market.bar_ms()).clamp(from, to), b.close)
+                    let last = i.checked_sub(1).map(|i| s.bars[i]);
+                    let price = last.map_or(pos.price, |b| b.close);
+                    let wait = cfg.max_fill_wait_ms;
+                    let silent_since = last.map_or(from, |b| b.open_time + market.bar_ms());
+                    // The data cannot show a bar after its own end. The symbol
+                    // is only dead when it was silent for the full wait while
+                    // other data continued.
+                    let end_of_data = market.data_end().is_none_or(|data_end| {
+                        to.saturating_add(wait) > data_end
+                            && silent_since.saturating_add(wait) > data_end
                     });
-                    Plan {
-                        id,
-                        end,
-                        exit_price: price,
-                        dead: true,
-                        next_funding,
+                    if end_of_data {
+                        Plan {
+                            id,
+                            end: to,
+                            exit_price: price,
+                            dead: false,
+                            next_funding,
+                        }
+                    } else {
+                        Plan {
+                            id,
+                            end: silent_since.max(from).min(to),
+                            exit_price: price,
+                            dead: true,
+                            next_funding,
+                        }
                     }
                 }
             }
@@ -324,7 +345,12 @@ fn rebalance(
             },
         };
         let old_qty = old.map_or(0.0, |p| p.qty);
-        let new_qty = weight * base / price;
+        // A zero weight closes the position whatever the price is.
+        let new_qty = if weight == 0.0 {
+            0.0
+        } else {
+            weight * base / price
+        };
         let delta = new_qty - old_qty;
         if delta != 0.0 {
             let costs = &cfg.costs;
@@ -524,15 +550,49 @@ mod tests {
 
     #[test]
     fn a_delisted_symbol_closes_at_its_last_close_with_penalty() {
-        // The series ends after 50 bars, in the middle of the week.
+        // A ends after 50 bars, in the middle of the week; B trades on.
         let m = Market::new(
             STEP,
-            vec![series("A", 50, |i| if i < 49 { 100.0 } else { 40.0 })],
+            vec![
+                series("A", 50, |i| if i < 49 { 100.0 } else { 40.0 }),
+                series("B", 400, |_| 1.0),
+            ],
         );
         let out = run(&m, &one(0.5), &[0], WEEK_MS, &config(0.0));
         // qty 5: loss 300, penalty 10 % of 200.
         near(out.final_equity, 1_000.0 - 300.0 - 20.0);
         assert_eq!(out.weeks[0].delisted_exits, 1);
+    }
+
+    #[test]
+    fn a_symbol_that_stops_before_the_end_of_data_is_still_delisted() {
+        // All data ends at hour 120, before the fill wait after the exit is
+        // over. A stopped at hour 50, so it was silent for longer than a day
+        // while B traded on.
+        let m = Market::new(
+            STEP,
+            vec![
+                series("A", 50, |i| if i < 49 { 100.0 } else { 40.0 }),
+                series("B", 120, |_| 1.0),
+            ],
+        );
+        let out = run(&m, &one(0.5), &[0], WEEK_MS, &config(0.0));
+        near(out.final_equity, 1_000.0 - 300.0 - 20.0);
+        assert_eq!(out.weeks[0].delisted_exits, 1);
+    }
+
+    #[test]
+    fn the_end_of_data_is_not_a_delisting() {
+        // All data ends at hour 160, the exit fill would be at hour 169.
+        let m = Market::new(
+            STEP,
+            vec![series("A", 160, |i| if i < 100 { 100.0 } else { 110.0 })],
+        );
+        let out = run(&m, &one(1.0), &[0], WEEK_MS, &config(0.001));
+        // qty 10: fee 1.0 in, gain 100, normal fee 1.1 out at the last close.
+        near(out.final_equity, 1_000.0 - 1.0 + 100.0 - 1.1);
+        assert_eq!(out.weeks[0].delisted_exits, 0);
+        near(out.weeks[0].turnover, (1_000.0 + 1_100.0) / 1_000.0);
     }
 
     #[test]

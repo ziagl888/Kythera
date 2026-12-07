@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
+use kythera_history::exclusions::{EXCLUDED_SYMBOLS, update_excluded};
 use kythera_history::report::write_gap_report;
-use kythera_history::sync::{Options, sync};
-use kythera_history::{Dataset, SYNC_STATUS};
+use kythera_history::sync::{Options, client, sync};
+use kythera_history::{Dataset, SYNC_STATUS, is_month, sync_status_text};
 
 const USAGE: &str = "\
 kythera-history: public Binance USDT-M futures archive (no API key)
@@ -17,19 +18,10 @@ USAGE:
 
 sync loads 15m candles, 1h candles and funding rates, delisted symbols included.
 It verifies each file against its SHA-256 checksum and skips verified files.
+A sync of all symbols also adds the TradFi perpetuals of the public exchangeInfo
+to <DIR>/excluded_symbols.txt and keeps the symbols that are there already.
 report writes <DIR>/reports/gaps.csv.
 ";
-
-/// `YYYY-MM`; the month filter compares text, so the shape matters.
-fn is_month(text: &str) -> bool {
-    let b = text.as_bytes();
-    b.len() == 7
-        && b[4] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| i == 4 || c.is_ascii_digit())
-        && ("01"..="12").contains(&&text[5..])
-}
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
@@ -72,12 +64,16 @@ async fn main() -> Result<ExitCode> {
             {
                 return Err(e).context("cannot remove the old completeness marker");
             }
-            let s = sync(&options).await?;
+            let mut s = sync(&options).await?;
+            // A failed update of the TradFi list blocks the marker like a failed file.
+            if full {
+                match update_excluded(&client()?, &options.root).await {
+                    Ok(n) => println!("{n} symbols in {EXCLUDED_SYMBOLS}"),
+                    Err(e) => s.failed.push(format!("{EXCLUDED_SYMBOLS}: {e:#}")),
+                }
+            }
             if full && s.failed.is_empty() && s.downloaded + s.present > 0 {
-                std::fs::write(
-                    &status,
-                    format!("{} symbols from {}\n", s.symbols, options.from_month),
-                )?;
+                std::fs::write(&status, sync_status_text(s.symbols, &options.from_month))?;
             }
             println!(
                 "{} symbols, {} downloaded, {} already present, {} failed",

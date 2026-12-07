@@ -45,7 +45,7 @@ pub fn client() -> Result<Client> {
     Ok(Client::builder().timeout(Duration::from_secs(60)).build()?)
 }
 
-async fn get(client: &Client, url: &str, query: &[(&str, &str)]) -> Result<Vec<u8>> {
+pub(crate) async fn get(client: &Client, url: &str, query: &[(&str, &str)]) -> Result<Vec<u8>> {
     let mut url = reqwest::Url::parse(url)?;
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);

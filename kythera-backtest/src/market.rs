@@ -35,6 +35,8 @@ pub struct Series {
 pub struct Market {
     bar_ms: i64,
     series: Vec<Series>,
+    /// Latest bar close over all series, the end of the loaded data.
+    data_end: Option<i64>,
 }
 
 impl Market {
@@ -47,11 +49,26 @@ impl Market {
             s.funding.sort_by_key(|f| f.time);
             s.funding.dedup_by_key(|f| f.time);
         }
-        Self { bar_ms, series }
+        let data_end = series
+            .iter()
+            .filter_map(|s| s.bars.last())
+            .map(|b| b.open_time.saturating_add(bar_ms))
+            .max();
+        Self {
+            bar_ms,
+            series,
+            data_end,
+        }
     }
 
     pub fn bar_ms(&self) -> i64 {
         self.bar_ms
+    }
+
+    /// Close time of the latest bar over all series. `None` without bars.
+    /// After this time the data cannot tell whether a symbol still trades.
+    pub fn data_end(&self) -> Option<i64> {
+        self.data_end
     }
 
     pub fn len(&self) -> usize {
@@ -160,5 +177,24 @@ mod tests {
         assert_eq!(m.view(19).symbol(0).bars.len(), 1);
         assert_eq!(m.view(20).symbol(0).bars.len(), 2);
         assert_eq!(m.view(20).symbol(0).funding.len(), 1);
+    }
+
+    #[test]
+    fn data_end_is_the_latest_close_over_all_series() {
+        let series = |name: &str, bars: Vec<Bar>| Series {
+            symbol: name.into(),
+            bars,
+            funding: Vec::new(),
+        };
+        let m = Market::new(
+            10,
+            vec![
+                series("A", vec![bar(0), bar(10)]),
+                series("B", vec![bar(30)]),
+                series("C", Vec::new()),
+            ],
+        );
+        assert_eq!(m.data_end(), Some(40));
+        assert_eq!(Market::new(10, Vec::new()).data_end(), None);
     }
 }
