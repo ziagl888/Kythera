@@ -6,6 +6,7 @@ It uses public endpoints only. It needs no API key.
 Task: T-2026-KYT-9050-162. The acceptance criteria are in `SPEC-T-2026-KYT-9050-162.md`.
 
 Status 2026-12-07: The collector does not run in operation yet. There is one live test of 8 minutes against a test database.
+The code fixes the review findings of 2026-12-07. The team plans a second, longer live test.
 
 ## What the collector collects
 
@@ -40,23 +41,35 @@ The modules are in `kythera-collector/src/`:
 |---|---|
 | `main` | Start, arguments, tasks, heartbeat, clean stop |
 | `config` | Values with defaults, TOML file, limit checks |
-| `ratelimit` | Budget in a sliding window, no I/O |
-| `binance/rest` | HTTP client, budget before each request, pause on 429 and 418 |
+| `ratelimit` | Budget in a sliding window with live and backfill priority, no I/O |
+| `binance/rest` | HTTP client, budget before each request, pause on 429, 418 and 403 |
 | `binance/parse` | Parsers for REST and WebSocket, prices as exact decimals |
 | `universe` | Filter, new symbols, removed symbols, guard against a broken snapshot |
 | `candles` | Find gaps, load candles through REST |
 | `oi` | Load open interest, obey the 30-day window |
 | `funding` | Detect settlements, measure the interval of each symbol |
 | `ws` | Connections, stream allocation, reconnect with backoff |
-| `db` | Migration, batch writes, repeat after an error |
+| `db` | Migration, batch writes, classes of errors, time limits |
 | `stats` | Counters for the log and the heartbeat |
 
 ### Rules in the code
 
 - The code has no `unsafe`. The workspace lint `unsafe_code = "forbid"` enforces that.
 - Clippy forbids `unwrap`, `expect` and `panic` outside of the tests.
-- Each queue has a fixed size. The sender waits when the queue is full.
+- Each queue has a fixed size.
+- A REST collector waits when the queue is full. The collector can load its data again.
+- A WebSocket connection waits for `queue_send_timeout_ms` when the queue is full. Then it drops the message and counts it in `rows_lost` and `ws_queue_full`.
+  Then it reconnects and writes the outage to `stream_gaps` with the reason `row queue full`.
 - Each reconnect waits first. The wait time grows from 1 s to 60 s.
+- Each REST retry waits with an exponential backoff from 0.5 s to 30 s, with jitter.
+- Each wait of the REST client ends at the stop signal.
+- Each REST request has a priority, `Live` or `Backfill`. A backfill request gets no budget while a live request waits.
+- Each database call has a time limit. A call without an answer drops the connection and counts as a transient error.
+- The writer sends a batch again after a transient error. The backoff grows from 0.5 s to 30 s, with jitter.
+- After a permanent error the writer tries 3 times for each table. Then it drops the rows of that table and counts them in `rows_lost`.
+  It writes the other tables of the batch. Then it closes the queue, counts the rows in the queue as lost and stops the process with exit code 1.
+  Reason: A later candle would become the head of its series at the next start. The hole before it would stay.
+- After the stop signal the writer makes 2 attempts with a statement limit of 5 s. Then it counts the rows as lost and the exit code is 1.
 - Each write statement is an upsert or a `DO NOTHING`. A second attempt makes no duplicate row.
 - All times are UTC. Each time column has the type `timestamptz`.
 
@@ -108,9 +121,13 @@ The template is `collector.example.toml`. An unknown key stops the start.
 | `[open_interest]` | `backfill_days`, `overlap_points` | 30 days, 3 points |
 | `[funding]` | `premium_poll_secs`, `premium_store_secs`, `backfill_days` | 60 s, 300 s, 30 days |
 | `[whales]` | `default_threshold_usdt`, `[whales.thresholds]` | 100 000, BTCUSDT 1 000 000, ETHUSDT 500 000 |
-| `[websocket]` | `max_streams_per_conn`, `backoff_min_ms`, `backoff_max_ms` | 200, 1 000, 60 000 |
-| `[rest]` | `weight_per_minute`, `futures_data_per_5min`, `funding_per_5min` | 1 800, 900, 300 |
-| `[db]` | `batch_rows`, `flush_ms`, `queue_rows` | 1 000, 1 000, 50 000 |
+| `[websocket]` | `max_streams_per_conn`, `backoff_min_ms`, `backoff_max_ms`, `queue_send_timeout_ms` | 200, 1 000, 60 000, 5 000 |
+| `[rest]` | `weight_per_minute`, `futures_data_per_5min`, `funding_per_5min`, `live_reserve_pct` | 1 800, 900, 300, 10 |
+| `[db]` | `batch_rows`, `flush_ms`, `queue_rows`, `connect_timeout_secs`, `statement_timeout_secs`, `allow_plaintext_remote` | 1 000, 1 000, 50 000, 10, 30, `false` |
+
+`live_reserve_pct` is the percent of each budget that only live requests use. The range is 0 to 90.
+Migrations have a limit of 300 s. They take an advisory lock, so two processes that start together do not collide.
+The collector does not start when the database host is not the local machine. `allow_plaintext_remote = true` permits it and writes a warning.
 
 The collector reads three environment variables:
 
@@ -119,6 +136,9 @@ The collector reads three environment variables:
 | `DATABASE_URL` | Connection to PostgreSQL. Mandatory. The collector never writes it to the log. |
 | `COLLECTOR_CONFIG` | Path of the TOML file. Optional. |
 | `COLLECTOR_LOG` | Log filter, for example `info` or `debug`. Optional. |
+
+Only the tests read the variable `KYTHERA_TEST_DATABASE_URL`. The collector ignores it.
+The test database must be a database for tests only. The tests add a CHECK constraint for test symbols.
 
 The file with the environment variables is in `.gitignore`. A template with placeholders is next to it.
 The repository is public. Do not write a password into a file that Git tracks.
@@ -134,7 +154,11 @@ Rust 1.100.1 is necessary. The file `rust-toolchain.toml` selects this version.
 5. Start a limited run: `target/release/kythera-collector --config collector.toml --run-for-secs 600`.
 6. Read the line `heartbeat` in the log. It comes each minute.
 
-Without `--run-for-secs` the collector runs until it gets Ctrl+C. Then it writes all rows of the queue.
+Without `--run-for-secs` the collector runs until it gets a stop signal. Then it writes all rows of the queue.
+These signals stop the collector cleanly:
+
+- Linux: SIGTERM and SIGINT. `systemctl stop` and `docker stop` send SIGTERM.
+- Windows: Ctrl+C, Ctrl+Break and console close.
 
 CAUTION: Do not start the collector on the production machine before Michi agrees.
 All programs of one IP address share one REST budget at Binance.
@@ -142,7 +166,7 @@ All programs of one IP address share one REST budget at Binance.
 ### Gates
 
 The four gates run on the local machine. The workflow `.github/workflows/rust-collector.yml` also runs them on GitHub.
-Status 2026-12-07: The workflow is not on GitHub yet, see the SPEC, "CI status".
+Status 2026-12-07: The workflow commit is on the remote branch. A green run on GitHub is OPEN, see the SPEC, "CI status".
 
 ```text
 cargo fmt --all --check
@@ -151,8 +175,20 @@ cargo test --locked
 cargo deny --locked check
 ```
 
+The integration tests run each write statement against PostgreSQL or TimescaleDB. They also run the WebSocket task against a local WebSocket server.
+The database tests read `KYTHERA_TEST_DATABASE_URL`. Without it they skip on a developer machine and fail in CI.
+The CI workflow starts a TimescaleDB service container, `timescale/timescaledb:2.26.3-pg17`.
+
+To run them locally, start a throwaway container:
+
+```text
+docker run -d --name kythera-test-db -e POSTGRES_PASSWORD=<password> -p 55432:5432 timescale/timescaledb:2.26.3-pg17
+KYTHERA_TEST_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:55432/postgres cargo test --locked
+docker rm -f kythera-test-db
+```
+
 `deny.toml` permits only the licenses MIT, Apache-2.0, BSD-3-Clause, ISC and Unicode-3.0.
-A second version of the same crate is an error. The file gives two exceptions with their reason.
+A second version of the same crate is an error. The file gives two exceptions with their reason and a check date.
 
 ## Live test of 2026-12-07
 
@@ -202,12 +238,11 @@ The test does not cover the reconciler for all candles. The small budget was suf
 - **Open interest exists for 30 days only.** Binance keeps the history of `openInterestHist` for 30 days. A longer outage loses data permanently.
 - **Liquidations and whale trades have no reload.** Data from the time of an outage is not there. `stream_gaps` gives each outage with its start and end.
 - **The REST budget applies per IP address.** The collector reads the counter of Binance from each answer. When other programs use the budget, it loads candles more slowly.
-- **The budget has no priorities.** With a small budget, the load of old candles can delay a `premiumIndex` request.
-- **A permanent database error stops all writes.** The writer sends a batch again until it succeeds. The queue fills, then all collectors wait.
+- **A permanent database error stops the collector.** The writer drops the rows of the rejected table and counts them in `rows_lost`. Then the process ends with exit code 1.
+- **HTTP 403 pauses all REST requests.** 403 means the firewall limit of Binance. The pause lasts 300 s, or `Retry-After` with 60 s at least.
 - **`funding_slot` is not unique per symbol.** See the live test.
 - **The WebSocket traffic is high.** Binance sends each open candle approximately each 250 ms. That is approximately 45 GB per day without compression.
-- **The connection to the database has no encryption** (`NoTls`). That is correct for `127.0.0.1`, not for a foreign network.
-- **The counters `candle_series_lagging` and `oi_symbols_lagging`** show the state at the start of a pass. They do not go down during a long pass.
+- **The connection to the database has no encryption** (`NoTls`). That is correct for `127.0.0.1`, not for a foreign network. A remote host needs `allow_plaintext_remote = true`.
 
 ## Shadow operation and comparison with the Python collectors
 
@@ -241,7 +276,7 @@ Michi decides these points. Until then the given default applies.
 |---|---|---|
 | Universe | USDT contracts of the types `PERPETUAL` and `TRADIFI_PERPETUAL` | `PERPETUAL` only (no stocks and commodities) |
 | Whale threshold | 100 000 USDT, BTCUSDT 1 000 000, ETHUSDT 500 000 | 25 000 USDT as in the old system, or a threshold per symbol from the volume |
-| TLS to the database | `NoTls` | TLS, when the database is not on `127.0.0.1` |
+| TLS to the database | `NoTls`; a guard stops the start for a remote host unless `allow_plaintext_remote = true` | TLS, when the database is not on `127.0.0.1` |
 | REST budget in shadow operation | 1 800 weight per minute | a smaller budget, an own IP address, or throttle the Python collectors first |
 | TLS library | `ring` (builds without cmake and NASM, marked deprecated by rustls) | `aws-lc-rs` |
 | Certificates | Store of the operating system | fixed list in the program |
