@@ -453,14 +453,27 @@ impl Db {
     }
 
     /// Newest stored candle per series: (symbol, tf, open time in ms).
-    pub async fn load_candle_heads(&self) -> Result<Vec<(String, String, i64)>> {
+    ///
+    /// One index lookup per known symbol. A `max` over the whole table grows
+    /// with the data and would reach the statement time limit at the start.
+    pub async fn load_candle_heads(
+        &self,
+        intervals: &[String],
+    ) -> Result<Vec<(String, String, i64)>> {
         let client = self.client().await?;
         let rows = self
             .timed(
                 "load the candle heads",
                 client.query(
-                    "SELECT symbol, tf, max(open_time) FROM v2raw.candles GROUP BY symbol, tf",
-                    &[],
+                    "SELECT s.symbol, t.tf, h.open_time
+                     FROM v2raw.symbols s
+                     CROSS JOIN unnest($1::text[]) AS t(tf)
+                     CROSS JOIN LATERAL (
+                         SELECT c.open_time FROM v2raw.candles c
+                         WHERE c.symbol = s.symbol AND c.tf = t.tf
+                         ORDER BY c.open_time DESC LIMIT 1
+                     ) h",
+                    &[&intervals],
                 ),
             )
             .await?;
@@ -488,13 +501,25 @@ impl Db {
     }
 
     pub async fn load_oi_heads(&self) -> Result<HashMap<String, i64>> {
-        self.load_heads("SELECT symbol, max(ts) FROM v2raw.open_interest GROUP BY symbol")
-            .await
+        self.load_heads(
+            "SELECT s.symbol, h.ts FROM v2raw.symbols s
+             CROSS JOIN LATERAL (
+                 SELECT o.ts FROM v2raw.open_interest o
+                 WHERE o.symbol = s.symbol ORDER BY o.ts DESC LIMIT 1
+             ) h",
+        )
+        .await
     }
 
     pub async fn load_funding_heads(&self) -> Result<HashMap<String, i64>> {
-        self.load_heads("SELECT symbol, max(funding_time) FROM v2raw.funding_rates GROUP BY symbol")
-            .await
+        self.load_heads(
+            "SELECT s.symbol, h.funding_time FROM v2raw.symbols s
+             CROSS JOIN LATERAL (
+                 SELECT f.funding_time FROM v2raw.funding_rates f
+                 WHERE f.symbol = s.symbol ORDER BY f.funding_time DESC LIMIT 1
+             ) h",
+        )
+        .await
     }
 
     pub async fn last_heartbeat_ms(&self) -> Result<Option<i64>> {

@@ -211,6 +211,48 @@ async fn migration_creates_the_schema_once() {
 /// Oracle: spec-anchored — AK31: a second write attempt makes no duplicate
 /// row; and the SPEC invariants money (exact decimals) and time (UTC
 /// instants). Each of the seven write statements runs against PostgreSQL.
+/// Oracle: spec-anchored — AK13: after a restart the fill continues after
+/// the newest stored candle of each configured interval.
+#[tokio::test]
+async fn candle_heads_are_the_newest_candle_per_series() {
+    let Some(db) = test_db(&DbCfg::default()).await else {
+        return;
+    };
+    let symbol = "IT_HEAD";
+    let client = db.client().await.expect("client");
+    client
+        .execute(
+            "INSERT INTO v2raw.symbols (symbol, pair, contract_type, status, base_asset,
+                quote_asset, margin_asset, underlying_type, is_collected)
+             VALUES ($1, $1, 'PERPETUAL', 'TRADING', 'IT', 'USDT', 'USDT', 'COIN', false)
+             ON CONFLICT (symbol) DO NOTHING",
+            &[&symbol],
+        )
+        .await
+        .expect("symbol");
+    let mut batch = Batch::default();
+    batch.push(candle(symbol, T0, "1"));
+    batch.push(candle(symbol, T0 + 300_000, "2"));
+    let flushed = flush(
+        &db,
+        &mut batch,
+        &Stats::default(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(flushed, Flush::Written);
+
+    let heads = db
+        .load_candle_heads(&["5m".to_owned(), "1h".to_owned()])
+        .await
+        .expect("heads");
+    let own: Vec<_> = heads.into_iter().filter(|h| h.0 == symbol).collect();
+    assert_eq!(
+        own,
+        vec![(symbol.to_owned(), "5m".to_owned(), T0 + 300_000)]
+    );
+}
+
 #[tokio::test]
 async fn each_table_takes_a_batch_and_a_repeat_makes_no_duplicate() {
     let Some(db) = test_db(&DbCfg::default()).await else {

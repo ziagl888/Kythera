@@ -34,7 +34,7 @@ use crate::binance::parse::{
 };
 use crate::candles::{Observation, SharedHeads};
 use crate::config::{WhaleCfg, WsCfg};
-use crate::model::{GapRow, Interval, Row, WhaleRow, now_ms};
+use crate::model::{CandleRow, GapRow, Interval, Row, WhaleRow, now_ms};
 use crate::stats::{self, Stats};
 use crate::universe::Universe;
 
@@ -42,6 +42,9 @@ pub const LIQUIDATION_STREAM: &str = "!forceOrder@arr";
 /// A connection that lived this long resets the backoff counter.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// A candle or trade connection without data for this many idle times is
+/// replaced, also when it still answers pings.
+const DATA_IDLE_FACTOR: u32 = 3;
 /// Outage reason when the row queue stayed full.
 const QUEUE_FULL: &str = "row queue full";
 
@@ -271,17 +274,7 @@ impl WsContext {
             }
         };
         match row {
-            // The wait has a limit: while it lasts the session reads no
-            // frame and sends no ping.
-            Ok(Some(row)) => match self.rows.send_timeout(row, self.queue_timeout()).await {
-                Ok(()) => Handled::Done,
-                Err(SendTimeoutError::Closed(_)) => Handled::QueueClosed,
-                Err(SendTimeoutError::Timeout(_)) => {
-                    stats::add(&self.stats.rows_lost, 1);
-                    stats::add(&self.stats.ws_queue_full, 1);
-                    Handled::QueueFull
-                }
-            },
+            Ok(Some(row)) => self.enqueue(row).await,
             Ok(None) => Handled::Done,
             Err(e) => {
                 stats::add(&self.stats.parse_errors, 1);
@@ -289,6 +282,39 @@ impl WsContext {
                 Handled::Done
             }
         }
+    }
+
+    /// Puts one row into the queue. The wait has a limit: while it lasts
+    /// the session reads no frame and sends no ping.
+    ///
+    /// A candle moves the head of its series only after it has its place in
+    /// the queue. A dropped candle stays a gap, and REST loads it again.
+    async fn enqueue(&self, row: Row) -> Handled {
+        match tokio::time::timeout(self.queue_timeout(), self.rows.reserve()).await {
+            Ok(Ok(permit)) => {
+                // No await point between the head and the send.
+                if let Row::Candle(candle) = &row
+                    && !self.take_candle(candle)
+                {
+                    return Handled::Done;
+                }
+                permit.send(row);
+                Handled::Done
+            }
+            Ok(Err(_)) => Handled::QueueClosed,
+            Err(_) => {
+                stats::add(&self.stats.rows_lost, 1);
+                stats::add(&self.stats.ws_queue_full, 1);
+                Handled::QueueFull
+            }
+        }
+    }
+
+    /// Moves the head to this candle. False when the REST reconciler stored
+    /// it while the row waited for the queue.
+    fn take_candle(&self, candle: &CandleRow) -> bool {
+        let mut heads = self.heads.lock().unwrap_or_else(|e| e.into_inner());
+        heads.observe(&candle.symbol, candle.interval, candle.open_ms) == Observation::Extends
     }
 
     fn kline_row(&self, text: &str) -> anyhow::Result<Option<Row>> {
@@ -303,7 +329,7 @@ impl WsContext {
             .heads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .observe(&candle.symbol, candle.interval, candle.open_ms);
+            .classify(&candle.symbol, candle.interval, candle.open_ms);
         // Only the direct successor of the stored series is written here.
         // The REST reconciler loads everything else in order.
         Ok((seen == Observation::Extends).then_some(Row::Candle(candle)))
@@ -399,9 +425,43 @@ impl Conn {
         }
     }
 
+    fn gap_row(&self, outage: &Outage, reason: String) -> GapRow {
+        GapRow {
+            stream_kind: self.kind.as_str(),
+            conn_id: i32::try_from(self.id).unwrap_or(i32::MAX),
+            stream_count: i32::try_from(self.streams.len()).unwrap_or(i32::MAX),
+            last_msg_ms: outage.last_msg_ms,
+            disconnected_ms: outage.disconnected_ms,
+            resumed_ms: now_ms(),
+            reason,
+        }
+    }
+
     async fn run(mut self) {
-        let mut attempt = 0u32;
         let mut outage: Option<Outage> = None;
+        self.keep_connected(&mut outage).await;
+        // An outage that is still open would be lost with this task.
+        if let Some(o) = outage {
+            let end = if self.cancel.is_cancelled() {
+                "collector stopped"
+            } else {
+                "connection closed"
+            };
+            let gap = self.gap_row(&o, format!("{}; {end}", o.reason));
+            let sent = self
+                .ctx
+                .rows
+                .send_timeout(Row::Gap(gap), self.ctx.queue_timeout())
+                .await;
+            if sent.is_err() {
+                stats::add(&self.ctx.stats.rows_lost, 1);
+            }
+        }
+    }
+
+    /// Connects and reconnects until the connection is not needed any more.
+    async fn keep_connected(&mut self, outage: &mut Option<Outage>) {
+        let mut attempt = 0u32;
         loop {
             if self.cancel.is_cancelled() {
                 return;
@@ -414,7 +474,7 @@ impl Conn {
             let end = tokio::select! {
                 () = self.cancel.cancelled() => return,
                 res = connect => match res {
-                    Ok(Ok((ws, _response))) => self.session(ws, &mut outage).await,
+                    Ok(Ok((ws, _response))) => self.session(ws, outage).await,
                     Ok(Err(e)) => SessionEnd::Lost { reason: format!("connect failed: {e}"), last_msg_ms: None },
                     Err(_) => SessionEnd::Lost { reason: "connect timeout".to_owned(), last_msg_ms: None },
                 },
@@ -434,7 +494,7 @@ impl Conn {
             // The first failure starts the outage. Later failed attempts
             // keep its start time.
             if outage.is_none() {
-                outage = Some(Outage {
+                *outage = Some(Outage {
                     last_msg_ms,
                     disconnected_ms: now_ms(),
                     reason: reason.clone(),
@@ -498,7 +558,12 @@ impl Conn {
         let mut request_id = 0u64;
         let mut last_frame = Instant::now();
         let mut last_msg_ms: Option<i64> = None;
+        let mut last_data = Instant::now();
         let idle = self.idle_timeout();
+        // Pongs keep `last_frame` fresh. A candle or trade connection that
+        // delivers no data needs its own limit. Liquidations can be rare.
+        let data_idle =
+            (self.kind != StreamKind::Liquidation).then(|| idle.saturating_mul(DATA_IDLE_FACTOR));
         let mut control_tick =
             tokio::time::interval(Duration::from_millis(ctx.cfg.subscribe_interval_ms));
         control_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -528,15 +593,7 @@ impl Conn {
                     "websocket: connected and subscribed"
                 );
                 if let Some(o) = outage.as_ref() {
-                    let gap = GapRow {
-                        stream_kind: self.kind.as_str(),
-                        conn_id: i32::try_from(self.id).unwrap_or(i32::MAX),
-                        stream_count: i32::try_from(self.streams.len()).unwrap_or(i32::MAX),
-                        last_msg_ms: o.last_msg_ms,
-                        disconnected_ms: o.disconnected_ms,
-                        resumed_ms: now_ms(),
-                        reason: o.reason.clone(),
-                    };
+                    let gap = self.gap_row(o, o.reason.clone());
                     match ctx
                         .rows
                         .send_timeout(Row::Gap(gap), ctx.queue_timeout())
@@ -578,6 +635,12 @@ impl Conn {
                     if last_frame.elapsed() > idle {
                         break SessionEnd::Lost { reason: format!("no frame for {} s", idle.as_secs()), last_msg_ms };
                     }
+                    if let Some(limit) = data_idle
+                        && !self.streams.is_empty()
+                        && last_data.elapsed() > limit
+                    {
+                        break SessionEnd::Lost { reason: format!("no data for {} s", limit.as_secs()), last_msg_ms };
+                    }
                     if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await {
                         break SessionEnd::Lost { reason: format!("ping failed: {e}"), last_msg_ms };
                     }
@@ -585,6 +648,7 @@ impl Conn {
                 frame = stream.next() => match frame {
                     Some(Ok(Message::Text(text))) => {
                         last_frame = Instant::now();
+                        last_data = last_frame;
                         last_msg_ms = Some(now_ms());
                         match ctx.handle(self.kind, text.as_str()).await {
                             Handled::Done => {}

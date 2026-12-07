@@ -55,16 +55,23 @@ impl HeadTracker {
         self.heads.get(symbol)?.get(&iv).copied()
     }
 
-    /// Classifies a closed candle and moves the head when it extends the series.
-    pub fn observe(&mut self, symbol: &str, iv: Interval, open_ms: i64) -> Observation {
+    /// Classifies a closed candle. The head does not move.
+    pub fn classify(&self, symbol: &str, iv: Interval, open_ms: i64) -> Observation {
         match self.head(symbol, iv) {
             Some(head) if open_ms <= head => Observation::Known,
-            Some(head) if open_ms == head + iv.ms() => {
-                self.advance(symbol, iv, open_ms);
-                Observation::Extends
-            }
+            Some(head) if open_ms == head + iv.ms() => Observation::Extends,
             _ => Observation::Gap,
         }
+    }
+
+    /// Classifies a closed candle and moves the head when it extends the
+    /// series. Call it only when the candle gets its place in the row queue.
+    pub fn observe(&mut self, symbol: &str, iv: Interval, open_ms: i64) -> Observation {
+        let seen = self.classify(symbol, iv, open_ms);
+        if seen == Observation::Extends {
+            self.advance(symbol, iv, open_ms);
+        }
+        seen
     }
 
     /// Moves the head forward to `open_ms`. A lower value is ignored.
@@ -134,6 +141,20 @@ pub fn plan_fetch(
     })
 }
 
+/// Plans the next request against the newest candle that counts as closed.
+/// Returns that time limit too: the parser drops each younger candle.
+fn plan_closed(
+    head: Option<i64>,
+    now_ms: i64,
+    grace_ms: i64,
+    iv_ms: i64,
+    backfill_ms: i64,
+) -> (i64, Option<FetchPlan>) {
+    let closed_before = now_ms - grace_ms;
+    let plan = plan_fetch(head, closed_before, iv_ms, backfill_ms, MAX_KLINES_LIMIT);
+    (closed_before, plan)
+}
+
 pub type SharedHeads = Arc<Mutex<HeadTracker>>;
 
 fn lock(heads: &SharedHeads) -> std::sync::MutexGuard<'_, HeadTracker> {
@@ -199,18 +220,18 @@ impl CandleReconciler {
 
     /// All series of the active universe that miss at least one closed candle.
     fn due_jobs(&self, universe: &Universe, intervals: &[Interval]) -> Vec<(String, Interval)> {
-        let now = now_ms() - self.grace_ms();
+        let now = now_ms();
         let heads = lock(&self.heads);
         let mut jobs = Vec::new();
         // Short intervals first: they are the most time-critical.
         for iv in intervals {
             for symbol in &universe.active {
-                let plan = plan_fetch(
+                let (_, plan) = plan_closed(
                     heads.head(symbol, *iv),
                     now,
+                    self.grace_ms(),
                     iv.ms(),
                     self.cfg.backfill_ms(*iv),
-                    MAX_KLINES_LIMIT,
                 );
                 if plan.is_some() {
                     jobs.push((symbol.clone(), *iv));
@@ -230,13 +251,14 @@ impl CandleReconciler {
     ) -> Result<bool> {
         for _ in 0..MAX_PAGES_PER_PASS {
             let head = lock(&self.heads).head(symbol, iv);
-            let Some(plan) = plan_fetch(
+            let (closed_before, plan) = plan_closed(
                 head,
                 now_ms(),
+                self.grace_ms(),
                 iv.ms(),
                 self.cfg.backfill_ms(iv),
-                MAX_KLINES_LIMIT,
-            ) else {
+            );
+            let Some(plan) = plan else {
                 return Ok(true);
             };
             let query = [
@@ -257,14 +279,13 @@ impl CandleReconciler {
                     cancel,
                 )
                 .await?;
-            let now = now_ms();
-            let candles = parse_klines_rest(symbol, iv, &body, now)?;
+            let candles = parse_klines_rest(symbol, iv, &body, closed_before)?;
             // Binance has no candle in the requested range (for example a
             // symbol younger than the backfill depth returns later candles,
             // an empty answer means there is nothing up to now).
             let new_head = candles
                 .last()
-                .map_or_else(|| last_closed_open(now, iv.ms()), |c| c.open_ms);
+                .map_or_else(|| last_closed_open(closed_before, iv.ms()), |c| c.open_ms);
             for candle in candles {
                 if self.rows.send(Row::Candle(candle)).await.is_err() {
                     return Ok(false);
@@ -281,6 +302,20 @@ mod tests {
     use super::*;
 
     const M5: i64 = 300_000;
+
+    /// Oracle: spec-anchored — AK12 (closed candles only). Hand-computed:
+    /// the candle with open time 3 000 000 ends at 3 300 000. With 20 s of
+    /// grace a local clock at 3 302 000 does not count it as closed, because
+    /// the clock can be ahead of Binance. At 3 325 000 it counts.
+    #[test]
+    fn a_candle_inside_the_grace_time_is_not_closed() {
+        let head = Some(3_000_000 - M5);
+        let (limit_ms, plan) = plan_closed(head, 3_302_000, 20_000, M5, 0);
+        assert_eq!(limit_ms, 3_282_000);
+        assert_eq!(plan, None);
+        let (_, plan) = plan_closed(head, 3_325_000, 20_000, M5, 0);
+        assert_eq!(plan.map(|p| (p.start_ms, p.limit)), Some((3_000_000, 1)));
+    }
 
     fn m5() -> Interval {
         Interval::parse("5m").expect("interval")

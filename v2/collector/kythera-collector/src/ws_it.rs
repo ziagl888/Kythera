@@ -12,6 +12,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::*;
 use crate::candles::HeadTracker;
+use crate::model::Interval;
 
 const AGG_TRADE: &str = include_str!("../tests/fixtures/ws_agg_trade.json");
 const STREAM: &str = "btcusdt@aggTrade";
@@ -233,6 +234,104 @@ async fn a_full_queue_drops_the_row_counts_it_and_reports_the_outage() {
     assert!(gap.last_msg_ms.is_some());
     stop(&h.cancel, h.task).await;
     server.abort();
+}
+
+const KLINE: &str = include_str!("../tests/fixtures/ws_kline_closed.json");
+
+/// Oracle: spec-anchored — the invariant in `candles.rs`: the newest stored
+/// candle of a series is its head. The queue is full, so the candle of the
+/// fixture (5m, open 1 796 627 700 000) is dropped. The head must stay one
+/// interval before it, so that the next pass loads it through REST. A second
+/// call with room in the queue stores it and moves the head.
+#[tokio::test]
+async fn a_candle_dropped_on_a_full_queue_does_not_move_the_head() {
+    let open_ms = 1_796_627_700_000_i64;
+    let iv = Interval::parse("5m").expect("interval");
+    let (rows_tx, mut rows) = mpsc::channel(1);
+    let (_universe_tx, universe) = watch::channel(Arc::new(Universe::default()));
+    let mut heads = HeadTracker::default();
+    heads.advance("BTCUSDT", iv, open_ms - 300_000);
+    let ctx = WsContext {
+        cfg: WsCfg {
+            queue_send_timeout_ms: 50,
+            ..WsCfg::default()
+        },
+        ws_url: String::new(),
+        liq_idle_timeout_secs: 100,
+        whales: WhaleCfg::default(),
+        heads: Arc::new(Mutex::new(heads)),
+        rows: rows_tx,
+        universe,
+        stats: Arc::new(Stats::default()),
+    };
+    let head = |ctx: &WsContext| ctx.heads.lock().expect("lock").head("BTCUSDT", iv);
+    let filler = Row::Gap(GapRow {
+        stream_kind: "kline",
+        conn_id: 0,
+        stream_count: 0,
+        last_msg_ms: None,
+        disconnected_ms: 0,
+        resumed_ms: 0,
+        reason: String::new(),
+    });
+    ctx.rows.try_send(filler).expect("fill the queue");
+
+    let handled = ctx.handle(StreamKind::Kline, KLINE.trim()).await;
+    assert_eq!(handled, Handled::QueueFull);
+    assert_eq!(head(&ctx), Some(open_ms - 300_000));
+
+    expect_gap(next_row(&mut rows).await);
+    let handled = ctx.handle(StreamKind::Kline, KLINE.trim()).await;
+    assert_eq!(handled, Handled::Done);
+    assert!(matches!(next_row(&mut rows).await, Row::Candle(_)));
+    assert_eq!(head(&ctx), Some(open_ms));
+}
+
+/// Oracle: spec-anchored — README "Limits of Binance": the address `/stream`
+/// accepts SUBSCRIBE and sends no data. A server that answers each ping but
+/// sends no data must not keep the connection. The idle time is 2 s, so the
+/// limit for data is 3 times that, 6 s.
+#[tokio::test]
+async fn a_connection_with_pongs_but_without_data_is_replaced() {
+    let mut h = start(16, |cfg| {
+        cfg.ping_interval_secs = 1;
+        cfg.idle_timeout_secs = 2;
+    })
+    .await;
+    let mut first = accept_subscribed(&h.listener).await;
+    // Reading the stream makes the library answer the pings.
+    let server = tokio::spawn(async move { while first.next().await.is_some() {} });
+    let _second = accept_subscribed(&h.listener).await;
+    let gap = expect_gap(next_row(&mut h.rows).await);
+    assert_eq!(gap.reason, "no data for 6 s");
+    server.abort();
+    stop(&h.cancel, h.task).await;
+}
+
+/// Oracle: spec-anchored — AK30: an outage of a stream is in `stream_gaps`,
+/// also when the collector stops before the stream is back.
+#[tokio::test]
+async fn an_outage_that_is_open_at_the_stop_is_stored() {
+    let mut h = start(16, |cfg| {
+        cfg.backoff_min_ms = 60_000;
+        cfg.backoff_max_ms = 60_000;
+    })
+    .await;
+    let first = accept_subscribed(&h.listener).await;
+    drop(first);
+    let deadline = std::time::Instant::now() + WAIT;
+    while h.stats.ws_reconnects.load(Ordering::Relaxed) < 1 {
+        assert!(std::time::Instant::now() < deadline, "the loss is seen");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop(&h.cancel, h.task).await;
+    let gap = expect_gap(next_row(&mut h.rows).await);
+    assert!(
+        gap.reason.ends_with("; collector stopped"),
+        "{}",
+        gap.reason
+    );
+    assert!(gap.resumed_ms >= gap.disconnected_ms);
 }
 
 /// Oracle: spec-anchored — review finding on the jitter source (R6):

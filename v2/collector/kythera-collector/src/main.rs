@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::binance::rest::RestClient;
+use crate::binance::rest::{RestClient, is_cancelled};
 use crate::candles::{CandleReconciler, HeadTracker};
 use crate::config::Config;
 use crate::db::Db;
@@ -239,11 +239,20 @@ async fn run(args: Args) -> Result<()> {
     // Registered before the first task starts: a stop signal during the
     // start must not end the process without a clean stop.
     let mut stop = StopSignals::new().context("cannot register the stop signals")?;
+    let cancel = CancellationToken::new();
+    // Watched from here on, so that a long start (for example a rate limit
+    // pause) ends at the stop signal too.
+    cancel_on_stop(
+        async move {
+            let signal = stop.recv().await;
+            tracing::info!(signal, "stop signal received; shutdown starts");
+        },
+        cancel.clone(),
+    );
 
     let started_ms = now_ms();
     let stats = Arc::new(Stats::default());
     let rest = Arc::new(RestClient::new(&cfg.binance, &cfg.rest, stats.clone())?);
-    let cancel = CancellationToken::new();
 
     // Universe: the first refresh must work, or there is nothing to collect.
     let (universe_tx, universe_rx) = watch::channel(Arc::new(Universe::default()));
@@ -255,15 +264,16 @@ async fn run(args: Args) -> Result<()> {
         tx: universe_tx,
     };
     let prev_active = control_db.load_active_symbols().await?;
-    let active = universe_task
-        .refresh(&prev_active, &cancel)
-        .await
-        .context("first universe refresh failed")?;
+    let active = match universe_task.refresh(&prev_active, &cancel).await {
+        Ok(active) => active,
+        Err(e) if is_cancelled(&e) => return Ok(()),
+        Err(e) => return Err(e.context("first universe refresh failed")),
+    };
     tracing::info!(symbols = active.len(), "universe loaded");
 
     // State of the last run.
     let mut heads = HeadTracker::default();
-    for (symbol, tf, open_ms) in control_db.load_candle_heads().await? {
+    for (symbol, tf, open_ms) in control_db.load_candle_heads(&cfg.candles.intervals).await? {
         if let Some(iv) = Interval::parse(&tf) {
             heads.advance(&symbol, iv, open_ms);
         }
@@ -273,8 +283,12 @@ async fn run(args: Args) -> Result<()> {
     let funding_heads = control_db.load_funding_heads().await?;
     let last_heartbeat = control_db.last_heartbeat_ms().await?;
 
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+
     let (rows_tx, rows_rx) = mpsc::channel::<Row>(cfg.db.queue_rows);
-    let writer = tokio::spawn(db::run_writer(
+    let mut writer = tokio::spawn(db::run_writer(
         writer_db,
         rows_rx,
         cfg.db.clone(),
@@ -404,32 +418,14 @@ async fn run(args: Args) -> Result<()> {
     let run_for = args
         .run_for_secs
         .map(|secs| Duration::from_secs(secs).saturating_sub(process_start.elapsed()));
-    let outcome = tokio::select! {
-        signal = stop.recv() => {
-            tracing::info!(signal, "stop signal received; shutdown starts");
-            Ok(())
-        }
-        () = sleep_or_forever(run_for) => {
-            tracing::info!("--run-for-secs elapsed; shutdown starts");
-            Ok(())
-        }
-        ended = tasks.join_next() => {
-            // No task ends by itself during normal operation.
-            let name = match ended {
-                Some(Ok(name)) => name.to_owned(),
-                Some(Err(e)) => format!("task failure: {e}"),
-                None => "no task".to_owned(),
-            };
-            Err(anyhow::anyhow!("task '{name}' ended unexpectedly"))
-        }
-    };
+    let (outcome, writer_end) = wait_for_end(&cancel, run_for, &mut tasks, &mut writer).await;
 
     cancel.cancel();
     let drain = async {
         while tasks.join_next().await.is_some() {}
-        match writer.await {
-            Ok(res) => res,
-            Err(e) => Err(anyhow::anyhow!("database writer task failed: {e}")),
+        match writer_end {
+            Some(res) => res,
+            None => writer_result(writer.await),
         }
     };
     let written = match tokio::time::timeout(SHUTDOWN_TIMEOUT, drain).await {
@@ -447,6 +443,58 @@ async fn run(args: Args) -> Result<()> {
     // The first error wins: a task that ended is the cause, lost rows are
     // the result.
     outcome.and(written)
+}
+
+/// Cancels the token when `stop` ends.
+fn cancel_on_stop(stop: impl Future<Output = ()> + Send + 'static, cancel: CancellationToken) {
+    tokio::spawn(async move {
+        stop.await;
+        cancel.cancel();
+    });
+}
+
+fn writer_result(joined: Result<Result<()>, tokio::task::JoinError>) -> Result<()> {
+    match joined {
+        Ok(res) => res,
+        Err(e) => Err(anyhow::anyhow!("database writer task failed: {e}")),
+    }
+}
+
+/// Waits until the run ends: stop signal (`cancel`), time limit, or a task
+/// that ended by itself. The second value is the result of the writer when
+/// it is already known; its handle must not be awaited again then.
+async fn wait_for_end(
+    cancel: &CancellationToken,
+    run_for: Option<Duration>,
+    tasks: &mut JoinSet<&'static str>,
+    writer: &mut JoinHandle<Result<()>>,
+) -> (Result<()>, Option<Result<()>>) {
+    let outcome = tokio::select! {
+        joined = &mut *writer => {
+            // The writer ends by itself only when it gave up rows.
+            let result = writer_result(joined);
+            let outcome = match &result {
+                Ok(()) => Err(anyhow::anyhow!("database writer ended unexpectedly")),
+                Err(_) => Ok(()),
+            };
+            return (outcome, Some(result));
+        }
+        () = cancel.cancelled() => Ok(()),
+        () = sleep_or_forever(run_for) => {
+            tracing::info!("--run-for-secs elapsed; shutdown starts");
+            Ok(())
+        }
+        ended = tasks.join_next() => {
+            // No task ends by itself during normal operation.
+            let name = match ended {
+                Some(Ok(name)) => name.to_owned(),
+                Some(Err(e)) => format!("task failure: {e}"),
+                None => "no task".to_owned(),
+            };
+            Err(anyhow::anyhow!("task '{name}' ended unexpectedly"))
+        }
+    };
+    (outcome, None)
 }
 
 async fn sleep_or_forever(duration: Option<Duration>) {
@@ -522,6 +570,37 @@ async fn heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle: spec-anchored — AK45: each wait ends at the stop signal. The
+    /// signal watch cancels the token also while the start still runs.
+    #[tokio::test]
+    async fn the_stop_signal_cancels_the_token() {
+        let cancel = CancellationToken::new();
+        cancel_on_stop(std::future::ready(()), cancel.clone());
+        tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+            .await
+            .expect("cancelled");
+    }
+
+    /// Oracle: spec-anchored — AK44: after the writer gave up rows, the
+    /// process ends. The other tasks keep running here, as the collectors
+    /// do when the row queue is closed.
+    #[tokio::test]
+    async fn a_writer_that_gives_up_ends_the_run() {
+        let mut tasks: JoinSet<&'static str> = JoinSet::new();
+        tasks.spawn(std::future::pending());
+        let mut writer = tokio::spawn(async { Err(anyhow::anyhow!("rows rejected")) });
+        let cancel = CancellationToken::new();
+        let (outcome, writer_end) = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_end(&cancel, None, &mut tasks, &mut writer),
+        )
+        .await
+        .expect("the run must end");
+        assert!(outcome.is_ok());
+        let error = writer_end.expect("writer result").expect_err("an error");
+        assert_eq!(error.to_string(), "rows rejected");
+    }
 
     fn args(list: &[&str]) -> Result<Args> {
         parse_args(list.iter().map(|s| (*s).to_owned()))

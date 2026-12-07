@@ -60,9 +60,13 @@ The modules are in `kythera-collector/src/`:
 - A REST collector waits when the queue is full. The collector can load its data again.
 - A WebSocket connection waits for `queue_send_timeout_ms` when the queue is full. Then it drops the message and counts it in `rows_lost` and `ws_queue_full`.
   Then it reconnects and writes the outage to `stream_gaps` with the reason `row queue full`.
+  A dropped candle does not move the head of its series. Thus REST loads it again.
+- A candle or trade connection without data for 3 times `idle_timeout_secs` reconnects, also when it answers pings.
+- An outage that is still open at the stop goes to `stream_gaps`.
 - Each reconnect waits first. The wait time grows from 1 s to 60 s.
 - Each REST retry waits with an exponential backoff from 0.5 s to 30 s, with jitter.
-- Each wait of the REST client ends at the stop signal.
+- Each wait of the REST client ends at the stop signal, also during the start.
+- REST stores a candle only `grace_secs` after its close time. The local clock can be ahead of Binance.
 - Each REST request has a priority, `Live` or `Backfill`. A backfill request gets no budget while a live request waits.
 - Each database call has a time limit. A call without an answer drops the connection and counts as a transient error.
 - The writer sends a batch again after a transient error. The backoff grows from 0.5 s to 30 s, with jitter.
@@ -221,6 +225,8 @@ The reason: The Python collectors of the same machine used almost all the weight
 | `stream_gaps` | 0 |
 | `collector_heartbeat` | 8 |
 
+This test ran before the decisions of 2026-12-07. The whale threshold was 100 000 USDT, BTCUSDT 1 000 000 and ETHUSDT 500 000.
+
 The test shows three facts about Binance:
 
 - The address `wss://fstream.binance.com/stream` confirms each `SUBSCRIBE`. But it sends no data.
@@ -289,3 +295,4 @@ Michi decides these points. Until then the given default applies.
 | Candle intervals in the WebSocket | all 5 intervals | only 5m in the WebSocket, the rest through REST: less traffic |
 | Target database | open | schema `v2raw` in `cryptodata` or an own database |
 | Server for permanent operation | open | a server after the shadow operation |
+| Schema compatibility | own schema `v2raw`: one table per data kind, `numeric` values | The KB task asks for a schema compatible with `cryptodata` (one table per symbol and interval, `double precision`) |
