@@ -364,9 +364,7 @@ impl Config {
         }
         let ws = &self.websocket;
         if ws.max_streams_per_conn == 0 || ws.max_streams_per_conn > BINANCE_MAX_STREAMS_PER_CONN {
-            bail!(
-                "websocket.max_streams_per_conn must be 1..={BINANCE_MAX_STREAMS_PER_CONN}"
-            );
+            bail!("websocket.max_streams_per_conn must be 1..={BINANCE_MAX_STREAMS_PER_CONN}");
         }
         if ws.subscribe_chunk == 0 || ws.subscribe_interval_ms < 100 {
             bail!(
@@ -381,7 +379,9 @@ impl Config {
             bail!("websocket.idle_timeout_secs must be greater than ping_interval_secs > 0");
         }
         if self.liquidations.idle_timeout_secs <= ws.ping_interval_secs {
-            bail!("liquidations.idle_timeout_secs must be greater than websocket.ping_interval_secs");
+            bail!(
+                "liquidations.idle_timeout_secs must be greater than websocket.ping_interval_secs"
+            );
         }
         let rest = &self.rest;
         if rest.weight_per_minute == 0 || rest.weight_per_minute > 2_400 {
@@ -432,7 +432,10 @@ mod tests {
     fn whale_threshold_default_and_override() {
         let cfg = Config::default();
         assert_eq!(cfg.whales.threshold_for("SOLUSDT"), Decimal::from(100_000));
-        assert_eq!(cfg.whales.threshold_for("BTCUSDT"), Decimal::from(1_000_000));
+        assert_eq!(
+            cfg.whales.threshold_for("BTCUSDT"),
+            Decimal::from(1_000_000)
+        );
         assert!(cfg.whales.threshold_for("ETHUSDT") > cfg.whales.threshold_for("SOLUSDT"));
     }
 

@@ -76,9 +76,15 @@ pub fn agg_trade_stream(symbol: &str) -> String {
 /// `jitter` is a value in 0.0..=1.0.
 pub fn backoff_ms(attempt: u32, min_ms: u64, max_ms: u64, jitter: f64) -> u64 {
     let exp = attempt.saturating_sub(1).min(20);
-    let base = min_ms.saturating_mul(1u64 << exp).clamp(min_ms, max_ms.max(min_ms));
+    let base = min_ms
+        .saturating_mul(1u64 << exp)
+        .clamp(min_ms, max_ms.max(min_ms));
     let half = base / 2;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
     let extra = (half as f64 * jitter.clamp(0.0, 1.0)) as u64;
     (half + extra).max(1)
 }
@@ -117,6 +123,7 @@ impl Allocator {
         }
     }
 
+    #[cfg(test)]
     pub fn conn_sizes(&self) -> Vec<usize> {
         self.conns.values().map(BTreeSet::len).collect()
     }
@@ -136,7 +143,10 @@ impl Allocator {
             if streams.is_empty() {
                 emptied.push(conn);
             } else {
-                actions.push(Action::Unsubscribe { conn, streams: gone });
+                actions.push(Action::Unsubscribe {
+                    conn,
+                    streams: gone,
+                });
             }
         }
         for conn in emptied {
@@ -155,14 +165,20 @@ impl Allocator {
             }
             let take: Vec<String> = added.drain(..free.min(added.len())).collect();
             streams.extend(take.iter().cloned());
-            actions.push(Action::Subscribe { conn, streams: take });
+            actions.push(Action::Subscribe {
+                conn,
+                streams: take,
+            });
         }
         while !added.is_empty() {
             let take: Vec<String> = added.drain(..self.max.min(added.len())).collect();
             let conn = self.next_id;
             self.next_id += 1;
             self.conns.insert(conn, take.iter().cloned().collect());
-            actions.push(Action::Open { conn, streams: take });
+            actions.push(Action::Open {
+                conn,
+                streams: take,
+            });
         }
         actions
     }
@@ -196,7 +212,13 @@ impl WsContext {
         {
             if let ControlReply::Error { id, code, msg } = reply {
                 stats::add(&self.stats.ws_control_errors, 1);
-                tracing::warn!(kind = kind.as_str(), ?id, code, msg, "websocket: control request rejected");
+                tracing::warn!(
+                    kind = kind.as_str(),
+                    ?id,
+                    code,
+                    msg,
+                    "websocket: control request rejected"
+                );
             }
             return true;
         }
@@ -285,7 +307,10 @@ enum SessionEnd {
     /// Shutdown or close request: the connection task ends.
     Finished,
     /// The connection was lost: reconnect.
-    Lost { reason: String, last_msg_ms: Option<i64> },
+    Lost {
+        reason: String,
+        last_msg_ms: Option<i64>,
+    },
 }
 
 struct Outage {
@@ -350,7 +375,11 @@ impl Conn {
                     Err(_) => SessionEnd::Lost { reason: "connect timeout".to_owned(), last_msg_ms: None },
                 },
             };
-            let SessionEnd::Lost { reason, last_msg_ms } = end else {
+            let SessionEnd::Lost {
+                reason,
+                last_msg_ms,
+            } = end
+            else {
                 return;
             };
             if started.elapsed() >= STABLE_AFTER {
@@ -373,7 +402,14 @@ impl Conn {
                 self.ctx.cfg.backoff_max_ms,
                 jitter(),
             );
-            tracing::warn!(kind = self.kind.as_str(), conn = self.id, attempt, pause_ms = pause, reason, "websocket: connection lost; reconnect after backoff");
+            tracing::warn!(
+                kind = self.kind.as_str(),
+                conn = self.id,
+                attempt,
+                pause_ms = pause,
+                reason,
+                "websocket: connection lost; reconnect after backoff"
+            );
             let sleep = tokio::time::sleep(Duration::from_millis(pause));
             tokio::pin!(sleep);
             loop {
@@ -390,7 +426,11 @@ impl Conn {
         }
     }
 
-    fn control_chunks(&self, method: &'static str, list: Vec<String>) -> Vec<(&'static str, Vec<String>)> {
+    fn control_chunks(
+        &self,
+        method: &'static str,
+        list: Vec<String>,
+    ) -> Vec<(&'static str, Vec<String>)> {
         list.chunks(self.ctx.cfg.subscribe_chunk.max(1))
             .map(|c| (method, c.to_vec()))
             .collect()
@@ -415,21 +455,30 @@ impl Conn {
         let mut last_frame = Instant::now();
         let mut last_msg_ms: Option<i64> = None;
         let idle = self.idle_timeout();
-        let mut control_tick = tokio::time::interval(Duration::from_millis(ctx.cfg.subscribe_interval_ms));
+        let mut control_tick =
+            tokio::time::interval(Duration::from_millis(ctx.cfg.subscribe_interval_ms));
         control_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping_tick = tokio::time::interval(Duration::from_secs(ctx.cfg.ping_interval_secs));
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Connections do not all reach the maximum age in the same second.
         let stagger_secs = u64::from(self.id % 100) * 20;
         let max_age = tokio::time::sleep(Duration::from_secs(
-            ctx.cfg.max_conn_age_secs.saturating_sub(stagger_secs).max(60),
+            ctx.cfg
+                .max_conn_age_secs
+                .saturating_sub(stagger_secs)
+                .max(60),
         ));
         tokio::pin!(max_age);
         stats::add_gauge(&ctx.stats.ws_connected, 1);
         let end = loop {
             if !resumed && pending.is_empty() {
                 resumed = true;
-                tracing::info!(kind = self.kind.as_str(), conn = self.id, streams = self.streams.len(), "websocket: connected and subscribed");
+                tracing::info!(
+                    kind = self.kind.as_str(),
+                    conn = self.id,
+                    streams = self.streams.len(),
+                    "websocket: connected and subscribed"
+                );
                 if let Some(o) = outage.take() {
                     let gap = GapRow {
                         stream_kind: self.kind.as_str(),
@@ -511,9 +560,18 @@ impl WsManager {
     pub async fn run(self, cancel: CancellationToken) {
         let max = self.ctx.cfg.max_streams_per_conn;
         let mut allocators = [
-            (StreamKind::Kline, Allocator::new(max, StreamKind::Kline.first_conn_id())),
-            (StreamKind::AggTrade, Allocator::new(max, StreamKind::AggTrade.first_conn_id())),
-            (StreamKind::Liquidation, Allocator::new(max, StreamKind::Liquidation.first_conn_id())),
+            (
+                StreamKind::Kline,
+                Allocator::new(max, StreamKind::Kline.first_conn_id()),
+            ),
+            (
+                StreamKind::AggTrade,
+                Allocator::new(max, StreamKind::AggTrade.first_conn_id()),
+            ),
+            (
+                StreamKind::Liquidation,
+                Allocator::new(max, StreamKind::Liquidation.first_conn_id()),
+            ),
         ];
         let mut senders: HashMap<u32, mpsc::Sender<ConnCmd>> = HashMap::new();
         let mut tasks: JoinSet<()> = JoinSet::new();
@@ -523,7 +581,8 @@ impl WsManager {
             for (kind, allocator) in &mut allocators {
                 let desired = self.desired(*kind, &universe);
                 for action in allocator.reconcile(&desired) {
-                    self.apply(*kind, action, &mut senders, &mut tasks, &cancel).await;
+                    self.apply(*kind, action, &mut senders, &mut tasks, &cancel)
+                        .await;
                 }
             }
             tokio::select! {
@@ -544,11 +603,17 @@ impl WsManager {
             StreamKind::Kline => universe
                 .active
                 .iter()
-                .flat_map(|s| self.kline_intervals.iter().map(move |iv| kline_stream(s, *iv)))
+                .flat_map(|s| {
+                    self.kline_intervals
+                        .iter()
+                        .map(move |iv| kline_stream(s, *iv))
+                })
                 .collect(),
-            StreamKind::AggTrade if self.whales_enabled => {
-                universe.active.iter().map(|s| agg_trade_stream(s)).collect()
-            }
+            StreamKind::AggTrade if self.whales_enabled => universe
+                .active
+                .iter()
+                .map(|s| agg_trade_stream(s))
+                .collect(),
             StreamKind::Liquidation if self.liquidations_enabled => {
                 BTreeSet::from([LIQUIDATION_STREAM.to_owned()])
             }
@@ -651,7 +716,10 @@ mod tests {
         assert_eq!(
             actions,
             vec![
-                Action::Unsubscribe { conn: 1, streams: vec!["a".to_owned()] },
+                Action::Unsubscribe {
+                    conn: 1,
+                    streams: vec!["a".to_owned()]
+                },
                 Action::Close { conn: 2 },
             ]
         );

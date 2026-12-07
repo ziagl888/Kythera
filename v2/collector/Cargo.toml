@@ -4,7 +4,7 @@ members = ["kythera-collector"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 

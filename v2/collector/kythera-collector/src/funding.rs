@@ -119,15 +119,10 @@ pub struct FundingCollector {
 impl FundingCollector {
     pub async fn run(mut self, cancel: CancellationToken) {
         let mut watch = SettlementWatch::default();
-        let mut cursor = self
-            .last_funding
-            .values()
-            .copied()
-            .max()
-            .map_or_else(
-                || now_ms() - i64::from(self.cfg.backfill_days) * 24 * HOUR_MS,
-                |t| t - CURSOR_OVERLAP_MS,
-            );
+        let mut cursor = self.last_funding.values().copied().max().map_or_else(
+            || now_ms() - i64::from(self.cfg.backfill_days) * 24 * HOUR_MS,
+            |t| t - CURSOR_OVERLAP_MS,
+        );
         let mut last_store_slot: Option<i64> = None;
         let mut pending_since: Option<i64> = None;
         let mut pending_polls = 0u32;
@@ -135,7 +130,9 @@ impl FundingCollector {
         let mut last_fetch: Option<Instant> = None;
         let mut last_info: Option<Instant> = None;
         let period = Duration::from_secs(self.cfg.premium_poll_secs);
-        let store_ms = i64::try_from(self.cfg.premium_store_secs).unwrap_or(300).saturating_mul(1000);
+        let store_ms = i64::try_from(self.cfg.premium_store_secs)
+            .unwrap_or(300)
+            .saturating_mul(1000);
 
         loop {
             let universe = self.universe.borrow().clone();
@@ -148,7 +145,9 @@ impl FundingCollector {
                             tracing::info!(changed, "funding: declared intervals updated");
                         }
                     }
-                    Err(e) => tracing::warn!(error = %format!("{e:#}"), "funding: fundingInfo failed"),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "funding: fundingInfo failed")
+                    }
                 }
             }
 
@@ -187,7 +186,10 @@ impl FundingCollector {
                             let arrived = newest.is_some_and(|t| t >= since - MINUTE_MS);
                             if arrived || pending_polls >= MAX_PENDING_POLLS {
                                 if !arrived {
-                                    tracing::warn!(settled_ms = since, "funding: settlement detected but no rows arrived");
+                                    tracing::warn!(
+                                        settled_ms = since,
+                                        "funding: settlement detected but no rows arrived"
+                                    );
                                 }
                                 pending_since = None;
                                 pending_polls = 0;
@@ -195,7 +197,9 @@ impl FundingCollector {
                             }
                         }
                     }
-                    Err(e) => tracing::warn!(error = %format!("{e:#}"), "funding: fundingRate failed"),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "funding: fundingRate failed")
+                    }
                 }
             }
 
@@ -207,14 +211,20 @@ impl FundingCollector {
     }
 
     async fn refresh_funding_info(&self) -> Result<u64> {
-        let body = self.rest.get("/fapi/v1/fundingInfo", &[], Budget::Funding).await?;
+        let body = self
+            .rest
+            .get("/fapi/v1/fundingInfo", &[], Budget::Funding)
+            .await?;
         let info = parse_funding_info(&body)?;
         self.db.store_funding_intervals(&info).await
     }
 
     /// One `premiumIndex` request for all symbols, reduced to the universe.
     async fn poll_premium(&self, universe: &Universe) -> Result<Vec<PremiumRow>> {
-        let body = self.rest.get("/fapi/v1/premiumIndex", &[], Budget::Weight(10)).await?;
+        let body = self
+            .rest
+            .get("/fapi/v1/premiumIndex", &[], Budget::Weight(10))
+            .await?;
         let mut rows = parse_premium_index(&body)?;
         rows.retain(|p| universe.active.contains(&p.symbol));
         Ok(rows)
@@ -238,7 +248,10 @@ impl FundingCollector {
                 ("startTime", start.to_string()),
                 ("limit", FUNDING_PAGE.to_string()),
             ];
-            let body = self.rest.get("/fapi/v1/fundingRate", &query, Budget::Funding).await?;
+            let body = self
+                .rest
+                .get("/fapi/v1/fundingRate", &query, Budget::Funding)
+                .await?;
             let page = parse_funding_rates(&body)?;
             let page_len = page.len();
             let mut last_ms = start;
@@ -354,7 +367,10 @@ mod tests {
             Some(settle)
         );
         // No second report for the same settlement.
-        assert_eq!(watch.observe("XUSDT", settle + HOUR_MS, settle + 62_000), None);
+        assert_eq!(
+            watch.observe("XUSDT", settle + HOUR_MS, settle + 62_000),
+            None
+        );
     }
 
     /// Oracle: spec-anchored — Binance moves the next funding time when it

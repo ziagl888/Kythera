@@ -99,7 +99,12 @@ impl RestClient {
 
     /// Sends a GET request and returns the body. Waits for the budget first.
     /// Retries on 429/418 (after Retry-After), on 5xx and on transport errors.
-    pub async fn get(&self, path: &str, query: &[(&str, String)], budget: Budget) -> Result<Vec<u8>> {
+    pub async fn get(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        budget: Budget,
+    ) -> Result<Vec<u8>> {
         let url = format!("{}{}", self.base, path);
         let mut attempt = 0u32;
         loop {
@@ -113,7 +118,8 @@ impl RestClient {
                 Ok(resp) => {
                     let status = resp.status();
                     if let Some(used) = header_u64(&resp, "x-mbx-used-weight-1m") {
-                        self.weight.observe_used(u32::try_from(used).unwrap_or(u32::MAX));
+                        self.weight
+                            .observe_used(u32::try_from(used).unwrap_or(u32::MAX));
                     }
                     let retry_after = header_u64(&resp, "retry-after");
                     match classify(status.as_u16(), retry_after) {
@@ -181,9 +187,18 @@ mod tests {
     #[test]
     fn classify_status_codes() {
         assert_eq!(classify(200, None), Verdict::Ok);
-        assert_eq!(classify(429, Some(7)), Verdict::RateLimited(Duration::from_secs(7)));
-        assert_eq!(classify(429, None), Verdict::RateLimited(Duration::from_secs(60)));
-        assert_eq!(classify(418, Some(5)), Verdict::RateLimited(Duration::from_secs(60)));
+        assert_eq!(
+            classify(429, Some(7)),
+            Verdict::RateLimited(Duration::from_secs(7))
+        );
+        assert_eq!(
+            classify(429, None),
+            Verdict::RateLimited(Duration::from_secs(60))
+        );
+        assert_eq!(
+            classify(418, Some(5)),
+            Verdict::RateLimited(Duration::from_secs(60))
+        );
         assert_eq!(classify(503, None), Verdict::Retry);
         assert_eq!(classify(400, None), Verdict::Fatal);
     }

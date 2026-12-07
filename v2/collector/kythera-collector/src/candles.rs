@@ -111,15 +111,22 @@ pub fn plan_fetch(
         None => {
             let from = now_ms - backfill_ms;
             // Round up to the grid; at least the newest closed candle.
-            (from.div_euclid(iv_ms) * iv_ms + if from.rem_euclid(iv_ms) == 0 { 0 } else { iv_ms })
-                .min(last)
+            (from.div_euclid(iv_ms) * iv_ms
+                + if from.rem_euclid(iv_ms) == 0 {
+                    0
+                } else {
+                    iv_ms
+                })
+            .min(last)
         }
     };
     if start > last {
         return None;
     }
     let missing = (last - start) / iv_ms + 1;
-    let limit = u32::try_from(missing).unwrap_or(u32::MAX).clamp(1, max_limit.max(1));
+    let limit = u32::try_from(missing)
+        .unwrap_or(u32::MAX)
+        .clamp(1, max_limit.max(1));
     Some(FetchPlan {
         start_ms: start,
         limit,
@@ -177,7 +184,9 @@ impl CandleReconciler {
     }
 
     fn grace_ms(&self) -> i64 {
-        i64::try_from(self.cfg.grace_secs).unwrap_or(0).saturating_mul(1000)
+        i64::try_from(self.cfg.grace_secs)
+            .unwrap_or(0)
+            .saturating_mul(1000)
     }
 
     /// All series of the active universe that miss at least one closed candle.
@@ -224,7 +233,11 @@ impl CandleReconciler {
             ];
             let body = self
                 .rest
-                .get("/fapi/v1/klines", &query, Budget::Weight(klines_weight(plan.limit)))
+                .get(
+                    "/fapi/v1/klines",
+                    &query,
+                    Budget::Weight(klines_weight(plan.limit)),
+                )
                 .await?;
             let now = now_ms();
             let candles = parse_klines_rest(symbol, iv, &body, now)?;

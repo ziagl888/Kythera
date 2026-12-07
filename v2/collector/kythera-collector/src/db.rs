@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, mpsc};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
@@ -32,11 +32,18 @@ const MIGRATIONS: &[(i32, &str, &str)] = &[(
     include_str!("../../migrations/0001_init.sql"),
 )];
 
-fn ts(ms: i64) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp_millis(ms)
+/// Unix milliseconds to a UTC instant. `None` outside the range of the
+/// `time` crate (years -9999..=9999).
+fn ts(ms: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
 }
 
-fn opt_ts(ms: i64) -> Option<DateTime<Utc>> {
+/// UTC instant to Unix milliseconds.
+fn to_ms(t: OffsetDateTime) -> i64 {
+    i64::try_from(t.unix_timestamp_nanos().div_euclid(1_000_000)).unwrap_or(i64::MAX)
+}
+
+fn opt_ts(ms: i64) -> Option<OffsetDateTime> {
     if ms > 0 { ts(ms) } else { None }
 }
 
@@ -149,9 +156,9 @@ impl Db {
         let quotes = col(|s| &s.quote_asset);
         let margins = col(|s| &s.margin_asset);
         let underlying = col(|s| &s.underlying_type);
-        let onboard: Vec<Option<DateTime<Utc>>> =
+        let onboard: Vec<Option<OffsetDateTime>> =
             snapshot.iter().map(|s| opt_ts(s.onboard_date)).collect();
-        let delivery: Vec<Option<DateTime<Utc>>> =
+        let delivery: Vec<Option<OffsetDateTime>> =
             snapshot.iter().map(|s| opt_ts(s.delivery_date)).collect();
         client
             .execute(
@@ -261,8 +268,8 @@ impl Db {
         Ok(rows
             .iter()
             .map(|r| {
-                let t: DateTime<Utc> = r.get(2);
-                (r.get(0), r.get(1), t.timestamp_millis())
+                let t: OffsetDateTime = r.get(2);
+                (r.get(0), r.get(1), to_ms(t))
             })
             .collect())
     }
@@ -273,8 +280,8 @@ impl Db {
         Ok(rows
             .iter()
             .map(|r| {
-                let t: DateTime<Utc> = r.get(1);
-                (r.get(0), t.timestamp_millis())
+                let t: OffsetDateTime = r.get(1);
+                (r.get(0), to_ms(t))
             })
             .collect())
     }
@@ -294,8 +301,8 @@ impl Db {
         let row = client
             .query_one("SELECT max(ts) FROM v2raw.collector_heartbeat", &[])
             .await?;
-        let t: Option<DateTime<Utc>> = row.get(0);
-        Ok(t.map(|t| t.timestamp_millis()))
+        let t: Option<OffsetDateTime> = row.get(0);
+        Ok(t.map(to_ms))
     }
 
     pub async fn insert_heartbeat(&self, started_ms: i64, stats_json: &str) -> Result<()> {
@@ -373,19 +380,24 @@ impl Batch {
     /// Returns the number of dropped invalid rows.
     fn normalize(&mut self) -> usize {
         let before = self.len();
-        self.candles.retain(|r| ts(r.open_ms).is_some() && ts(r.close_ms).is_some());
+        self.candles
+            .retain(|r| ts(r.open_ms).is_some() && ts(r.close_ms).is_some());
         self.oi.retain(|r| ts(r.ts_ms).is_some());
         self.funding.retain(|r| ts(r.funding_ms).is_some());
         self.premium.retain(|r| ts(r.ts_ms).is_some());
-        self.liq.retain(|r| ts(r.trade_ms).is_some() && ts(r.event_ms).is_some());
-        self.whales.retain(|r| ts(r.trade_ms).is_some() && ts(r.event_ms).is_some());
+        self.liq
+            .retain(|r| ts(r.trade_ms).is_some() && ts(r.event_ms).is_some());
+        self.whales
+            .retain(|r| ts(r.trade_ms).is_some() && ts(r.event_ms).is_some());
         self.gaps
             .retain(|r| ts(r.disconnected_ms).is_some() && ts(r.resumed_ms).is_some());
         let invalid = before - self.len();
         self.candles = dedupe_last(std::mem::take(&mut self.candles), |r| {
             (r.symbol.clone(), r.interval, r.open_ms)
         });
-        self.oi = dedupe_last(std::mem::take(&mut self.oi), |r| (r.symbol.clone(), r.ts_ms));
+        self.oi = dedupe_last(std::mem::take(&mut self.oi), |r| {
+            (r.symbol.clone(), r.ts_ms)
+        });
         self.premium = dedupe_last(std::mem::take(&mut self.premium), |r| {
             (r.symbol.clone(), r.ts_ms)
         });
@@ -414,7 +426,12 @@ impl Batch {
     }
 }
 
-async fn exec(client: &Client, sql: &str, params: &[&(dyn ToSql + Sync)], table: &str) -> Result<()> {
+async fn exec(
+    client: &Client,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+    table: &str,
+) -> Result<()> {
     client
         .execute(sql, params)
         .await
@@ -431,10 +448,18 @@ async fn write_candles(client: &Client, rows: &[CandleRow]) -> Result<()> {
     let open_time: Vec<_> = rows.iter().map(|r| ts(r.open_ms)).collect();
     let close_time: Vec<_> = rows.iter().map(|r| ts(r.close_ms)).collect();
     let dec = |f: fn(&CandleRow) -> Decimal| -> Vec<Decimal> { rows.iter().map(f).collect() };
-    let (open, high, low, close) = (dec(|r| r.open), dec(|r| r.high), dec(|r| r.low), dec(|r| r.close));
+    let (open, high, low, close) = (
+        dec(|r| r.open),
+        dec(|r| r.high),
+        dec(|r| r.low),
+        dec(|r| r.close),
+    );
     let (volume, quote_volume) = (dec(|r| r.volume), dec(|r| r.quote_volume));
     let trades: Vec<i64> = rows.iter().map(|r| r.trades).collect();
-    let (taker_base, taker_quote) = (dec(|r| r.taker_buy_volume), dec(|r| r.taker_buy_quote_volume));
+    let (taker_base, taker_quote) = (
+        dec(|r| r.taker_buy_volume),
+        dec(|r| r.taker_buy_quote_volume),
+    );
     let source: Vec<&str> = rows.iter().map(|r| r.source.as_str()).collect();
     exec(
         client,
@@ -457,8 +482,20 @@ async fn write_candles(client: &Client, rows: &[CandleRow]) -> Result<()> {
                 EXCLUDED.quote_volume, EXCLUDED.trades, EXCLUDED.taker_buy_volume,
                 EXCLUDED.taker_buy_quote_volume)",
         &[
-            &symbol, &tf, &open_time, &close_time, &open, &high, &low, &close, &volume,
-            &quote_volume, &trades, &taker_base, &taker_quote, &source,
+            &symbol,
+            &tf,
+            &open_time,
+            &close_time,
+            &open,
+            &high,
+            &low,
+            &close,
+            &volume,
+            &quote_volume,
+            &trades,
+            &taker_base,
+            &taker_quote,
+            &source,
         ],
         "candles",
     )
@@ -494,7 +531,10 @@ async fn write_funding(client: &Client, rows: &[FundingRow]) -> Result<()> {
     }
     let symbol: Vec<&str> = rows.iter().map(|r| r.symbol.as_str()).collect();
     let time: Vec<_> = rows.iter().map(|r| ts(r.funding_ms)).collect();
-    let slot: Vec<_> = rows.iter().map(|r| ts(funding_slot_ms(r.funding_ms))).collect();
+    let slot: Vec<_> = rows
+        .iter()
+        .map(|r| ts(funding_slot_ms(r.funding_ms)))
+        .collect();
     let rate: Vec<Decimal> = rows.iter().map(|r| r.funding_rate).collect();
     let mark: Vec<Option<Decimal>> = rows.iter().map(|r| r.mark_price).collect();
     let hours: Vec<Option<i16>> = rows.iter().map(|r| r.interval_hours).collect();
@@ -530,7 +570,9 @@ async fn write_premium(client: &Client, rows: &[PremiumRow]) -> Result<()> {
          SELECT * FROM unnest($1::text[], $2::timestamptz[], $3::numeric[], $4::numeric[],
                 $5::numeric[], $6::numeric[], $7::numeric[], $8::timestamptz[])
          ON CONFLICT (symbol, ts) DO NOTHING",
-        &[&symbol, &time, &mark, &index, &settle, &rate, &interest, &next],
+        &[
+            &symbol, &time, &mark, &index, &settle, &rate, &interest, &next,
+        ],
         "premium_index",
     )
     .await
@@ -546,7 +588,11 @@ async fn write_liq(client: &Client, rows: &[LiqRow]) -> Result<()> {
     let side: Vec<&str> = rows.iter().map(|r| r.side.as_str()).collect();
     let dec = |f: fn(&LiqRow) -> Decimal| -> Vec<Decimal> { rows.iter().map(f).collect() };
     let (price, avg_price) = (dec(|r| r.price), dec(|r| r.avg_price));
-    let (orig, filled, last) = (dec(|r| r.orig_qty), dec(|r| r.filled_qty), dec(|r| r.last_filled_qty));
+    let (orig, filled, last) = (
+        dec(|r| r.orig_qty),
+        dec(|r| r.filled_qty),
+        dec(|r| r.last_filled_qty),
+    );
     let value = dec(|r| r.value_usdt);
     let order_type: Vec<&str> = rows.iter().map(|r| r.order_type.as_str()).collect();
     let tif: Vec<&str> = rows.iter().map(|r| r.time_in_force.as_str()).collect();
@@ -561,8 +607,19 @@ async fn write_liq(client: &Client, rows: &[LiqRow]) -> Result<()> {
                 $10::text[], $11::text[], $12::text[], $13::timestamptz[])
          ON CONFLICT (symbol, trade_time, side, price, filled_qty) DO NOTHING",
         &[
-            &symbol, &trade_time, &side, &price, &avg_price, &orig, &filled, &last, &value,
-            &order_type, &tif, &status, &event_time,
+            &symbol,
+            &trade_time,
+            &side,
+            &price,
+            &avg_price,
+            &orig,
+            &filled,
+            &last,
+            &value,
+            &order_type,
+            &tif,
+            &status,
+            &event_time,
         ],
         "liquidations",
     )
@@ -593,8 +650,17 @@ async fn write_whales(client: &Client, rows: &[WhaleRow]) -> Result<()> {
                 $11::timestamptz[])
          ON CONFLICT (symbol, trade_time, agg_id) DO NOTHING",
         &[
-            &symbol, &trade_time, &agg_id, &price, &qty, &notional, &side, &first, &last,
-            &threshold, &event_time,
+            &symbol,
+            &trade_time,
+            &agg_id,
+            &price,
+            &qty,
+            &notional,
+            &side,
+            &first,
+            &last,
+            &threshold,
+            &event_time,
         ],
         "whale_trades",
     )
@@ -698,7 +764,10 @@ async fn flush(db: &Db, batch: &mut Batch, stats: &Stats, cancel: &CancellationT
                 tracing::error!(attempt, rows = batch.len(), error = %format!("{e:#}"), "database write failed; the batch is sent again");
                 if cancel.is_cancelled() && attempt >= SHUTDOWN_WRITE_ATTEMPTS {
                     stats::add(&stats.rows_lost, batch.len() as u64);
-                    tracing::error!(rows = batch.len(), "shutdown: rows given up after repeated write errors");
+                    tracing::error!(
+                        rows = batch.len(),
+                        "shutdown: rows given up after repeated write errors"
+                    );
                     return;
                 }
                 let pause = Duration::from_millis(crate::ws::backoff_ms(attempt, 500, 30_000, 0.5));

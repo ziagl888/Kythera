@@ -175,8 +175,7 @@ struct RawOi {
 }
 
 pub fn parse_oi_hist(body: &[u8]) -> Result<Vec<OiRow>> {
-    let raw: Vec<RawOi> =
-        serde_json::from_slice(body).context("openInterestHist: invalid JSON")?;
+    let raw: Vec<RawOi> = serde_json::from_slice(body).context("openInterestHist: invalid JSON")?;
     Ok(raw
         .into_iter()
         .map(|r| OiRow {
@@ -382,8 +381,14 @@ pub fn parse_ws_agg_trade(text: &str) -> Result<AggTrade<'_>> {
 /// the text is a data message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlReply {
-    Ok { id: u64 },
-    Error { id: Option<u64>, code: i64, msg: String },
+    Ok {
+        id: u64,
+    },
+    Error {
+        id: Option<u64>,
+        code: i64,
+        msg: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -473,7 +478,9 @@ mod tests {
     fn ws_kline_closed_and_open() {
         let closed = include_str!("../../tests/fixtures/ws_kline_closed.json");
         assert!(ws_kline_is_closed(closed));
-        let row = parse_ws_kline(closed).expect("parse").expect("closed candle");
+        let row = parse_ws_kline(closed)
+            .expect("parse")
+            .expect("closed candle");
         assert_eq!(row.symbol, "BTCUSDT");
         assert_eq!(row.interval, iv("5m"));
         assert_eq!(row.open_ms, 1_796_627_700_000);

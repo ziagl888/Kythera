@@ -72,7 +72,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => {
-                out.config = Some(PathBuf::from(it.next().context("--config needs a file path")?));
+                out.config = Some(PathBuf::from(
+                    it.next().context("--config needs a file path")?,
+                ));
             }
             "--check-config" => out.check_config = true,
             "--migrate-only" => out.migrate_only = true,
@@ -145,9 +147,16 @@ async fn run(args: Args) -> Result<()> {
     let db_url = std::env::var("DATABASE_URL")
         .context("environment variable DATABASE_URL is not set (see .env.example)")?;
 
-    // TLS for REST and WebSocket uses the ring provider (pure Rust build).
-    // An error only means that a provider is installed already.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // TLS for REST and WebSocket uses the ring provider: it builds without
+    // cmake or NASM on Windows and Linux. rustls marks it deprecated because
+    // it has no post-quantum key exchange; the Binance endpoints do not need
+    // one. An error only means that a provider is installed already.
+    #[expect(
+        deprecated,
+        reason = "ring is chosen for the simple build; see README, open decisions"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
 
     let control_db = Arc::new(Db::new(db_url.clone()));
     let writer_db = Arc::new(Db::new(db_url));
@@ -211,7 +220,10 @@ async fn run(args: Args) -> Result<()> {
             resumed_ms: started_ms,
             reason: "process restart".to_owned(),
         };
-        tracing::warn!(outage_secs = (started_ms - last) / 1000, "process restart: outage of all streams recorded");
+        tracing::warn!(
+            outage_secs = (started_ms - last) / 1000,
+            "process restart: outage of all streams recorded"
+        );
         // The queue is empty at this point, so this does not block.
         let _ = rows_tx.send(Row::Gap(gap)).await;
     }
@@ -297,7 +309,12 @@ async fn run(args: Args) -> Result<()> {
         });
     }
     {
-        let (db, stats, rest, cancel) = (control_db.clone(), stats.clone(), rest.clone(), cancel.clone());
+        let (db, stats, rest, cancel) = (
+            control_db.clone(),
+            stats.clone(),
+            rest.clone(),
+            cancel.clone(),
+        );
         let period = Duration::from_secs(cfg.health.heartbeat_secs);
         tasks.spawn(async move {
             heartbeat(db, stats, rest, started_ms, period, cancel).await;
@@ -428,7 +445,14 @@ mod tests {
     /// Oracle: spec-anchored — the options in the USAGE text.
     #[test]
     fn parses_the_documented_options() {
-        let a = args(&["--config", "c.toml", "--run-for-secs", "600", "--migrate-only"]).expect("args");
+        let a = args(&[
+            "--config",
+            "c.toml",
+            "--run-for-secs",
+            "600",
+            "--migrate-only",
+        ])
+        .expect("args");
         assert_eq!(a.config, Some(PathBuf::from("c.toml")));
         assert_eq!(a.run_for_secs, Some(600));
         assert!(a.migrate_only);

@@ -40,7 +40,11 @@ pub enum OiPlan {
     /// The newest `limit` points (no time range). Covers all missing points.
     Latest { limit: u32 },
     /// A page of an older range. More pages follow.
-    Range { start_ms: i64, end_ms: i64, limit: u32 },
+    Range {
+        start_ms: i64,
+        end_ms: i64,
+        limit: u32,
+    },
 }
 
 /// Newest grid point at `now_ms`.
@@ -50,14 +54,23 @@ pub fn newest_grid_point(now_ms: i64) -> i64 {
 
 fn ceil_to_grid(ms: i64) -> i64 {
     let floor = ms.div_euclid(OI_STEP_MS) * OI_STEP_MS;
-    if floor == ms { floor } else { floor + OI_STEP_MS }
+    if floor == ms {
+        floor
+    } else {
+        floor + OI_STEP_MS
+    }
 }
 
 /// Computes the next request for a symbol, or `None` when nothing is missing.
 ///
 /// `last_ms` is the newest stored point. `backfill_ms` is the depth of the
 /// first fill; it is cut to the Binance history window.
-pub fn plan_oi(last_ms: Option<i64>, now_ms: i64, backfill_ms: i64, overlap: u32) -> Option<OiPlan> {
+pub fn plan_oi(
+    last_ms: Option<i64>,
+    now_ms: i64,
+    backfill_ms: i64,
+    overlap: u32,
+) -> Option<OiPlan> {
     let newest = newest_grid_point(now_ms);
     let window = i64::from(OI_HISTORY_DAYS) * DAY_MS - HISTORY_MARGIN_MS;
     let oldest_allowed = ceil_to_grid(now_ms - window);
@@ -129,7 +142,9 @@ impl OiCollector {
     }
 
     pub async fn run(self, cancel: CancellationToken) {
-        let offset_ms = i64::try_from(self.cfg.poll_offset_secs).unwrap_or(15).saturating_mul(1000);
+        let offset_ms = i64::try_from(self.cfg.poll_offset_secs)
+            .unwrap_or(15)
+            .saturating_mul(1000);
         loop {
             let universe = self.universe.borrow().clone();
             let jobs: Vec<String> = universe
@@ -171,7 +186,11 @@ impl OiCollector {
                 .any(|s| matches!(self.plan(s), Some(OiPlan::Range { .. })));
             let wait_ms = if backfill_open {
                 // After errors the next pass waits longer (no tight retry loop).
-                if failed.load(Ordering::Relaxed) > 0 { 30_000 } else { 1_000 }
+                if failed.load(Ordering::Relaxed) > 0 {
+                    30_000
+                } else {
+                    1_000
+                }
             } else {
                 ms_until_next_poll(now_ms(), offset_ms)
             };
@@ -187,13 +206,14 @@ impl OiCollector {
         let Some(plan) = self.plan(symbol) else {
             return Ok(());
         };
-        let mut query = vec![
-            ("symbol", symbol.to_owned()),
-            ("period", "5m".to_owned()),
-        ];
+        let mut query = vec![("symbol", symbol.to_owned()), ("period", "5m".to_owned())];
         match plan {
             OiPlan::Latest { limit } => query.push(("limit", limit.to_string())),
-            OiPlan::Range { start_ms, end_ms, limit } => {
+            OiPlan::Range {
+                start_ms,
+                end_ms,
+                limit,
+            } => {
                 query.push(("limit", limit.to_string()));
                 query.push(("startTime", start_ms.to_string()));
                 query.push(("endTime", end_ms.to_string()));
@@ -201,7 +221,11 @@ impl OiCollector {
         }
         let body = self
             .rest
-            .get("/futures/data/openInterestHist", &query, Budget::FuturesData)
+            .get(
+                "/futures/data/openInterestHist",
+                &query,
+                Budget::FuturesData,
+            )
             .await?;
         let points = parse_oi_hist(&body)?;
         let newest = points.iter().map(|p| p.ts_ms).max();
@@ -268,10 +292,18 @@ mod tests {
     fn start_is_cut_to_the_history_window() {
         let now = T + 45 * DAY_MS + 7_000;
         let plan = plan_oi(Some(T), now, 0, 3).expect("gap");
-        let OiPlan::Range { start_ms, end_ms, limit } = plan else {
+        let OiPlan::Range {
+            start_ms,
+            end_ms,
+            limit,
+        } = plan
+        else {
             panic!("expected a range plan");
         };
-        assert!(start_ms >= now - 30 * DAY_MS, "start inside the 30-day window");
+        assert!(
+            start_ms >= now - 30 * DAY_MS,
+            "start inside the 30-day window"
+        );
         assert!(start_ms <= now - 30 * DAY_MS + 60 * 60_000);
         assert_eq!(start_ms % OI_STEP_MS, 0);
         assert_eq!(end_ms - start_ms, 499 * OI_STEP_MS);

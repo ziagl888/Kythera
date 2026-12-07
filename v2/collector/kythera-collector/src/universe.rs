@@ -38,10 +38,10 @@ pub struct Universe {
 /// True when the symbol matches the configured universe filter. The status
 /// is not part of this test.
 pub fn is_eligible(cfg: &UniverseCfg, s: &SymbolInfo) -> bool {
-    if !cfg.quote_assets.iter().any(|q| *q == s.quote_asset) {
+    if !cfg.quote_assets.contains(&s.quote_asset) {
         return false;
     }
-    if !cfg.contract_types.iter().any(|c| *c == s.contract_type) {
+    if !cfg.contract_types.contains(&s.contract_type) {
         return false;
     }
     if cfg.ascii_only
@@ -52,10 +52,10 @@ pub fn is_eligible(cfg: &UniverseCfg, s: &SymbolInfo) -> bool {
     {
         return false;
     }
-    if cfg.exclude.iter().any(|x| *x == s.symbol) {
+    if cfg.exclude.contains(&s.symbol) {
         return false;
     }
-    cfg.include.is_empty() || cfg.include.iter().any(|x| *x == s.symbol)
+    cfg.include.is_empty() || cfg.include.contains(&s.symbol)
 }
 
 /// Result of comparing a snapshot with the current universe.
@@ -118,7 +118,10 @@ pub struct UniverseTask {
 impl UniverseTask {
     /// Fetches exchangeInfo once, stores the result and publishes it.
     pub async fn refresh(&self, prev_active: &BTreeSet<String>) -> Result<BTreeSet<String>> {
-        let body = self.rest.get("/fapi/v1/exchangeInfo", &[], Budget::Weight(1)).await?;
+        let body = self
+            .rest
+            .get("/fapi/v1/exchangeInfo", &[], Budget::Weight(1))
+            .await?;
         let snapshot = parse_exchange_info(&body)?;
         let plan = plan_universe(&self.cfg, prev_active, &snapshot)?;
         let flags: Vec<bool> = snapshot
@@ -153,7 +156,9 @@ impl UniverseTask {
             }
             match self.refresh(&prev_active).await {
                 Ok(active) => prev_active = active,
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), "universe refresh failed; last universe stays active"),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "universe refresh failed; last universe stays active")
+                }
             }
         }
     }
