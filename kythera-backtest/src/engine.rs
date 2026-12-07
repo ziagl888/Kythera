@@ -71,7 +71,7 @@ pub struct Outcome {
     /// `(time, equity)` about hourly, for the drawdown.
     pub marks: Vec<(i64, f64)>,
     pub final_equity: f64,
-    /// Targets that had no price at the fill time.
+    /// Targets that had no price at the fill time, or that were invalid.
     pub skipped_targets: usize,
 }
 
@@ -215,10 +215,9 @@ fn hold(
     ledger.week.positions_without_funding += plans
         .iter()
         .filter(|p| {
-            market
-                .series(p.id)
-                .funding
-                .get(p.next_funding)
+            market.series(p.id).funding[p.next_funding..]
+                .iter()
+                .find(|f| positions.get(&p.id).is_some_and(|pos| f.time > pos.since))
                 .is_none_or(|f| f.time > p.end)
         })
         .count();
@@ -295,6 +294,11 @@ fn rebalance(
     let base = *equity;
     let mut wanted: BTreeMap<usize, f64> = BTreeMap::new();
     for t in targets {
+        // A broken signal must not poison the equity or abort the run.
+        if t.id >= market.len() || !t.weight.is_finite() {
+            *skipped += 1;
+            continue;
+        }
         *wanted.entry(t.id).or_insert(0.0) += t.weight;
     }
     let ids: Vec<usize> = {

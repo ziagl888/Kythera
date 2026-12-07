@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::read::{read_bars, read_funding};
 use crate::time_util::format_date;
@@ -53,7 +53,8 @@ pub fn write_gap_report(root: &Path) -> Result<String> {
     let mut csv = String::from("dataset,symbol,first,last,rows,missing,gaps,longest_gap\n");
     let mut summary = String::new();
     for dataset in Dataset::ALL {
-        let symbols = local_symbols(root, dataset).unwrap_or_default();
+        let symbols = local_symbols(root, dataset)
+            .with_context(|| format!("cannot read {} below the data root", dataset.name()))?;
         let (mut with_gaps, mut rows, mut missing) = (0, 0, 0);
         for symbol in &symbols {
             let times: Vec<i64> = match dataset.bar_ms() {
