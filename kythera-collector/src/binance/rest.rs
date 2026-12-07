@@ -235,7 +235,8 @@ impl RestClient {
                     match verdict {
                         Verdict::Ok => match resp.bytes().await {
                             Ok(body) => return Ok(body.to_vec()),
-                            Err(e) => anyhow!("GET {path}: body read failed: {e}"),
+                            Err(e) => anyhow::Error::new(e.without_url())
+                                .context(format!("GET {path}: body read failed")),
                         },
                         Verdict::RateLimited(pause) => {
                             stats::add(&self.stats.rest_rate_limited, 1);
@@ -255,7 +256,9 @@ impl RestClient {
                         }
                     }
                 }
-                Err(e) => anyhow!("GET {path}: {}", e.without_url()),
+                // The error stays in the chain: its source holds the cause
+                // (connection refused, DNS, TLS, timeout).
+                Err(e) => anyhow::Error::new(e.without_url()).context(format!("GET {path}")),
             };
             stats::add(&self.stats.rest_errors, 1);
             attempt += 1;
@@ -400,5 +403,49 @@ mod tests {
             .expect_err("must be cancelled");
         assert!(is_cancelled(&err), "{err:#}");
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Oracle: spec-anchored — the log must say why a request failed (OCR
+    /// finding rest.rs:258). The cause of a transport error (here: nothing
+    /// listens on the port) is in the source chain of `reqwest::Error`, so
+    /// that error must stay in the chain and not become a flat string.
+    #[tokio::test]
+    async fn a_transport_error_keeps_its_cause() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let cfg = RestCfg {
+            max_retries: 0,
+            ..RestCfg::default()
+        };
+        let binance = BinanceCfg {
+            rest_base: format!("http://127.0.0.1:{port}"),
+            ..BinanceCfg::default()
+        };
+        #[expect(deprecated, reason = "the same provider as in main")]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+        let client = RestClient::new(&binance, &cfg, Arc::new(Stats::default())).expect("client");
+        let err = client
+            .get(
+                "/fapi/v1/ping",
+                &[],
+                Budget::Weight(1),
+                Priority::Live,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("nothing listens");
+        let transport = err
+            .chain()
+            .find_map(|e| e.downcast_ref::<reqwest::Error>())
+            .unwrap_or_else(|| panic!("no reqwest::Error in the chain: {err:#}"));
+        assert!(transport.is_connect(), "{err:#}");
+        assert!(
+            std::error::Error::source(transport).is_some(),
+            "the cause is kept"
+        );
+        assert!(format!("{err:#}").contains("GET /fapi/v1/ping"), "{err:#}");
     }
 }

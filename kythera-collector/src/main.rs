@@ -12,6 +12,8 @@ mod model;
 mod oi;
 mod ratelimit;
 mod stats;
+#[cfg(test)]
+mod test_http;
 mod universe;
 mod ws;
 
@@ -367,14 +369,14 @@ async fn run(args: Args) -> Result<()> {
         });
     }
     if cfg.open_interest.enabled {
-        let collector = OiCollector {
-            cfg: cfg.open_interest.clone(),
-            rest: rest.clone(),
-            rows: rows_tx.clone(),
-            universe: universe_rx.clone(),
-            stats: stats.clone(),
-            heads: Mutex::new(oi_heads),
-        };
+        let collector = OiCollector::new(
+            cfg.open_interest.clone(),
+            rest.clone(),
+            rows_tx.clone(),
+            universe_rx.clone(),
+            stats.clone(),
+            oi_heads,
+        );
         let cancel = cancel.clone();
         tasks.spawn(async move {
             collector.run(cancel).await;
@@ -437,12 +439,25 @@ async fn run(args: Args) -> Result<()> {
     if let Err(e) = &written {
         tracing::error!(error = %format!("{e:#}"), "shutdown was not clean");
     }
-    write_heartbeat(&control_db, &stats, started_ms).await;
+    // After a stop that was not clean the newest heartbeat stays the last
+    // periodic one, so the outage that the next start records covers the
+    // rows that were lost.
+    if final_heartbeat_allowed(&outcome, &written) {
+        write_heartbeat(&control_db, &stats, started_ms).await;
+    } else {
+        tracing::warn!("no final heartbeat: the stop was not clean");
+    }
     let snapshot = stats.snapshot();
     tracing::info!(?snapshot, "collector stopped");
     // The first error wins: a task that ended is the cause, lost rows are
     // the result.
     outcome.and(written)
+}
+
+/// True when the stop is clean, so that the final heartbeat may mark the
+/// end of the collected data.
+fn final_heartbeat_allowed(outcome: &Result<()>, written: &Result<()>) -> bool {
+    outcome.is_ok() && written.is_ok()
 }
 
 /// Cancels the token when `stop` ends.
@@ -573,6 +588,20 @@ async fn heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle: spec-anchored — OCR finding main.rs:440: the next start
+    /// records the outage from the newest heartbeat on. After a stop that
+    /// was not clean (rows lost in the queue, writer gave up rows, a task
+    /// ended by itself) a final heartbeat would put that start after the
+    /// lost rows, so no `stream_gaps` row would cover them.
+    #[test]
+    fn no_final_heartbeat_after_a_stop_that_was_not_clean() {
+        let ok = || -> Result<()> { Ok(()) };
+        let lost = || -> Result<()> { Err(anyhow::anyhow!("rows in the queue are lost")) };
+        assert!(final_heartbeat_allowed(&ok(), &ok()));
+        assert!(!final_heartbeat_allowed(&ok(), &lost()));
+        assert!(!final_heartbeat_allowed(&lost(), &ok()));
+    }
 
     /// Oracle: spec-anchored — AK45: each wait ends at the stop signal. The
     /// signal watch cancels the token also while the start still runs.

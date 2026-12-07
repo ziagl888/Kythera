@@ -3,7 +3,7 @@
 //! All functions are pure: bytes or text in, typed rows out. Prices and
 //! quantities stay exact decimals; nothing passes through floating point.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer};
 
@@ -257,8 +257,16 @@ pub struct FundingInfo {
     pub funding_interval_hours: i16,
 }
 
+/// An empty list is an error: the store step sets each symbol that is not
+/// in the list to the default of 8 hours, so an empty answer would reset
+/// every declared interval.
 pub fn parse_funding_info(body: &[u8]) -> Result<Vec<FundingInfo>> {
-    serde_json::from_slice(body).context("fundingInfo: invalid JSON")
+    let info: Vec<FundingInfo> =
+        serde_json::from_slice(body).context("fundingInfo: invalid JSON")?;
+    if info.is_empty() {
+        bail!("fundingInfo: empty answer; the declared intervals stay unchanged");
+    }
+    Ok(info)
 }
 
 #[derive(Deserialize)]
@@ -546,6 +554,16 @@ mod tests {
         let rows = parse_funding_info(body).expect("parse");
         assert_eq!(rows[0].symbol, "GTCUSDT");
         assert_eq!(rows[0].funding_interval_hours, 4);
+    }
+
+    /// Oracle: spec-anchored — OCR finding db.rs:435: the store step sets
+    /// every collected symbol that is missing from the answer to 8 hours.
+    /// An empty answer would reset all declared intervals and write a false
+    /// change event per symbol, so it is rejected.
+    #[test]
+    fn an_empty_funding_info_is_rejected() {
+        assert!(parse_funding_info(b"[]").is_err());
+        assert!(parse_funding_info(b" [ ] ").is_err());
     }
 
     /// Oracle: spec-anchored — requirement 5: value = price * qty in USDT.

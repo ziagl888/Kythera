@@ -9,7 +9,7 @@
 //! - A symbol is in `active` only when it is eligible and its status is
 //!   `TRADING` in the same snapshot.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +33,8 @@ pub struct Universe {
     /// All symbols that match the filter, with any status. The liquidation
     /// collector uses this set, so a symbol in settlement is still accepted.
     pub eligible: BTreeSet<String>,
+    /// Listing time (ms) of each eligible symbol that declares one.
+    pub onboard_ms: BTreeMap<String, i64>,
 }
 
 /// True when the symbol matches the configured universe filter. The status
@@ -79,8 +81,12 @@ pub fn plan_universe(
 ) -> Result<UniversePlan> {
     let mut active = BTreeSet::new();
     let mut eligible = BTreeSet::new();
+    let mut onboard_ms = BTreeMap::new();
     for s in snapshot.iter().filter(|s| is_eligible(cfg, s)) {
         eligible.insert(s.symbol.clone());
+        if s.onboard_date > 0 {
+            onboard_ms.insert(s.symbol.clone(), s.onboard_date);
+        }
         if s.status == STATUS_TRADING {
             active.insert(s.symbol.clone());
         }
@@ -88,20 +94,35 @@ pub fn plan_universe(
     if active.is_empty() {
         bail!("exchangeInfo snapshot holds no eligible TRADING symbol");
     }
+    // A collected symbol that is still in the snapshot but no longer
+    // matches the filter was removed by the configuration, not by a broken
+    // snapshot. Only the other symbols count for the guard.
+    let filtered_out: BTreeSet<&str> = snapshot
+        .iter()
+        .filter(|s| !is_eligible(cfg, s))
+        .map(|s| s.symbol.as_str())
+        .collect();
+    let guarded = prev_active
+        .iter()
+        .filter(|s| !filtered_out.contains(s.as_str()))
+        .count();
     let kept = prev_active.intersection(&active).count();
     #[allow(clippy::cast_precision_loss)]
-    let min_kept = cfg.min_keep_ratio * prev_active.len() as f64;
+    let min_kept = cfg.min_keep_ratio * guarded as f64;
     #[allow(clippy::cast_precision_loss)]
     if (kept as f64) < min_kept {
         bail!(
-            "exchangeInfo snapshot keeps only {kept} of {} collected symbols; snapshot rejected",
-            prev_active.len()
+            "exchangeInfo snapshot keeps only {kept} of {guarded} collected symbols; snapshot rejected"
         );
     }
     let listed = active.difference(prev_active).cloned().collect();
     let delisted = prev_active.difference(&active).cloned().collect();
     Ok(UniversePlan {
-        universe: Universe { active, eligible },
+        universe: Universe {
+            active,
+            eligible,
+            onboard_ms,
+        },
         listed,
         delisted,
     })
@@ -264,5 +285,33 @@ mod tests {
         // Only 1 of 5 collected symbols is still in the snapshot.
         assert!(plan_universe(&cfg, &prev, &fixture()).is_err());
         assert!(plan_universe(&cfg, &prev, &[]).is_err());
+    }
+
+    /// Oracle: spec-anchored — OCR finding universe.rs:91: a symbol that the
+    /// operator removed with the filter is still in the snapshot, so its
+    /// removal is a decision and not a sign of a broken snapshot. Before
+    /// the fix every refresh rejected the snapshot and the collector did
+    /// not start. Fixture: BTCUSDT and one non-ASCII symbol are TRADING.
+    #[test]
+    fn a_narrowed_filter_is_not_a_broken_snapshot() {
+        let full = UniverseCfg::default();
+        let prev = plan_universe(&full, &BTreeSet::new(), &fixture())
+            .expect("plan")
+            .universe
+            .active;
+        assert_eq!(prev.len(), 2);
+        let narrow = UniverseCfg {
+            include: vec!["BTCUSDT".to_owned()],
+            min_keep_ratio: 0.9,
+            ..UniverseCfg::default()
+        };
+        let plan = plan_universe(&narrow, &prev, &fixture()).expect("narrowed filter");
+        assert_eq!(plan.universe.active, set(&["BTCUSDT"]));
+        assert_eq!(plan.delisted.len(), 1);
+        // A symbol that is missing from the snapshot still counts: the
+        // guard against a broken snapshot stays.
+        let mut prev_missing = prev.clone();
+        prev_missing.insert("GONEUSDT".to_owned());
+        assert!(plan_universe(&narrow, &prev_missing, &fixture()).is_err());
     }
 }

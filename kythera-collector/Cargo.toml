@@ -29,4 +29,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+# The tests open local sockets (TcpListener, TcpStream) and read and write them.
+tokio = { version = "1", features = ["test-util", "net", "io-util"] }

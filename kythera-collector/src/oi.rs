@@ -33,6 +33,13 @@ pub const OI_MAX_LIMIT: u32 = 500;
 const DAY_MS: i64 = 86_400_000;
 /// Safety distance to the 30-day edge of the Binance history.
 const HISTORY_MARGIN_MS: i64 = 30 * 60_000;
+/// Wait before an empty page of an old range is asked again.
+const EMPTY_RETRY_MS: i64 = 5 * 60_000;
+/// Empty answers for the same page after which the range counts as empty.
+const EMPTY_CONFIRMATIONS: u32 = 3;
+/// A live request is due this much before the poll time, so that a pass
+/// that starts a little early on the system clock still sends it.
+const POLL_SLACK_MS: i64 = 1_000;
 
 /// One `openInterestHist` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +101,34 @@ pub fn plan_oi(
     })
 }
 
+/// What an empty page of an old range means for the head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyPage {
+    /// The range has no data: continue after it.
+    Skip,
+    /// No proof yet: keep the head and ask again at this time (ms).
+    RetryAt(i64),
+}
+
+/// Decides about an empty page that ends at `end_ms`.
+///
+/// The range is empty for sure when the symbol was listed after it. Else
+/// the page counts as empty only after `EMPTY_CONFIRMATIONS` empty answers
+/// with `EMPTY_RETRY_MS` between them: a short outage of Binance can send an
+/// empty list, and a skip is a hole that cannot be repaired after 30 days.
+pub fn judge_empty_page(
+    end_ms: i64,
+    onboard_ms: Option<i64>,
+    empty_answers: u32,
+    now_ms: i64,
+) -> EmptyPage {
+    if onboard_ms.is_some_and(|listed| listed > end_ms) || empty_answers >= EMPTY_CONFIRMATIONS {
+        EmptyPage::Skip
+    } else {
+        EmptyPage::RetryAt(now_ms + EMPTY_RETRY_MS)
+    }
+}
+
 /// Milliseconds from `now_ms` to the next poll: the next 5-minute mark plus
 /// the configured offset.
 pub fn ms_until_next_poll(now_ms: i64, offset_ms: i64) -> i64 {
@@ -111,21 +146,66 @@ pub struct OiCollector {
     pub universe: watch::Receiver<Arc<Universe>>,
     pub stats: Arc<Stats>,
     /// Newest stored point per symbol (ms), loaded from the database.
-    pub heads: Mutex<HashMap<String, i64>>,
+    heads: Mutex<HashMap<String, i64>>,
+    /// Earliest time of the next request per symbol (ms).
+    not_before: Mutex<HashMap<String, i64>>,
+    /// Per symbol: start of the empty page and the number of empty answers.
+    empty_pages: Mutex<HashMap<String, (i64, u32)>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // The guard is never held across an await point.
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl OiCollector {
-    fn head(&self, symbol: &str) -> Option<i64> {
-        // The guard is never held across an await point.
-        self.heads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    pub fn new(
+        cfg: OiCfg,
+        rest: Arc<RestClient>,
+        rows: mpsc::Sender<Row>,
+        universe: watch::Receiver<Arc<Universe>>,
+        stats: Arc<Stats>,
+        heads: HashMap<String, i64>,
+    ) -> Self {
+        Self {
+            cfg,
+            rest,
+            rows,
+            universe,
+            stats,
+            heads: Mutex::new(heads),
+            not_before: Mutex::new(HashMap::new()),
+            empty_pages: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_due(&self, symbol: &str, now: i64) -> bool {
+        locked(&self.not_before)
             .get(symbol)
-            .copied()
+            .is_none_or(|t| now >= *t)
+    }
+
+    fn set_not_before(&self, symbol: &str, at_ms: i64) {
+        locked(&self.not_before).insert(symbol.to_owned(), at_ms);
+    }
+
+    /// Counts one more empty answer for the page that starts at `start_ms`.
+    fn note_empty(&self, symbol: &str, start_ms: i64) -> u32 {
+        let mut pages = locked(&self.empty_pages);
+        let entry = pages.entry(symbol.to_owned()).or_insert((start_ms, 0));
+        if entry.0 != start_ms {
+            *entry = (start_ms, 0);
+        }
+        entry.1 += 1;
+        entry.1
+    }
+
+    fn head(&self, symbol: &str) -> Option<i64> {
+        locked(&self.heads).get(symbol).copied()
     }
 
     fn set_head(&self, symbol: &str, ts_ms: i64) {
-        let mut heads = self.heads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heads = locked(&self.heads);
         let head = heads.entry(symbol.to_owned()).or_insert(ts_ms);
         if ts_ms > *head {
             *head = ts_ms;
@@ -142,63 +222,23 @@ impl OiCollector {
     }
 
     pub async fn run(self, cancel: CancellationToken) {
-        let offset_ms = i64::try_from(self.cfg.poll_offset_secs)
-            .unwrap_or(15)
-            .saturating_mul(1000);
+        let offset_ms = self.offset_ms();
         loop {
-            let universe = self.universe.borrow().clone();
-            let jobs: Vec<String> = universe
-                .active
-                .iter()
-                .filter(|s| self.plan(s).is_some())
-                .cloned()
-                .collect();
-            self.stats
-                .oi_symbols_lagging
-                .store(jobs.len() as u64, Ordering::Relaxed);
-            let failed = AtomicU32::new(0);
-            let work = futures_util::stream::iter(jobs).for_each_concurrent(
-                self.cfg.concurrency,
-                |symbol| {
-                    let this = &self;
-                    let failed = &failed;
-                    let cancel = &cancel;
-                    async move {
-                        if let Err(e) = this.fetch_symbol(&symbol, cancel).await {
-                            if is_cancelled(&e) {
-                                return;
-                            }
-                            failed.fetch_add(1, Ordering::Relaxed);
-                            if is_invalid_symbol(&e) {
-                                tracing::debug!(symbol, "open interest: symbol unknown to the endpoint");
-                            } else {
-                                tracing::warn!(symbol, error = %format!("{e:#}"), "open interest: request failed");
-                            }
-                        } else if this.plan(&symbol).is_none() {
-                            // Counted at the time of the event, so the
-                            // heartbeat shows the open rest of the pass.
-                            stats::dec(&this.stats.oi_symbols_lagging);
-                        }
-                    }
-                },
-            );
-            tokio::select! {
-                () = cancel.cancelled() => return,
-                () = work => {}
-            }
+            let Some(failed) = self.pass(&cancel).await else {
+                return;
+            };
             // Symbols in the first fill need more pages: continue at once.
             // All others wait for the next 5-minute mark.
+            // A page that waits after an empty answer does not count.
+            let universe = self.universe.borrow().clone();
+            let now = now_ms();
             let backfill_open = universe
                 .active
                 .iter()
-                .any(|s| matches!(self.plan(s), Some(OiPlan::Range { .. })));
+                .any(|s| matches!(self.plan(s), Some(OiPlan::Range { .. })) && self.is_due(s, now));
             let wait_ms = if backfill_open {
                 // After errors the next pass waits longer (no tight retry loop).
-                if failed.load(Ordering::Relaxed) > 0 {
-                    30_000
-                } else {
-                    1_000
-                }
+                if failed > 0 { 30_000 } else { 1_000 }
             } else {
                 ms_until_next_poll(now_ms(), offset_ms)
             };
@@ -206,6 +246,71 @@ impl OiCollector {
                 () = cancel.cancelled() => return,
                 () = tokio::time::sleep(Duration::from_millis(u64::try_from(wait_ms).unwrap_or(1_000))) => {}
             }
+        }
+    }
+
+    fn offset_ms(&self) -> i64 {
+        i64::try_from(self.cfg.poll_offset_secs)
+            .unwrap_or(15)
+            .saturating_mul(1000)
+    }
+
+    /// Symbols of the universe that get a request in this pass.
+    /// A live request is sent once per poll time, a page that came back
+    /// empty only after its wait.
+    fn due_jobs(&self) -> Vec<String> {
+        let universe = self.universe.borrow().clone();
+        let now = now_ms();
+        universe
+            .active
+            .iter()
+            .filter(|s| self.plan(s).is_some() && self.is_due(s, now))
+            .cloned()
+            .collect()
+    }
+
+    /// Number of symbols that miss at least one point.
+    fn lagging(&self) -> usize {
+        let universe = self.universe.borrow().clone();
+        universe
+            .active
+            .iter()
+            .filter(|s| self.plan(s).is_some())
+            .count()
+    }
+
+    /// One pass over the due symbols. Returns the number of failed
+    /// requests, or `None` on shutdown.
+    async fn pass(&self, cancel: &CancellationToken) -> Option<u32> {
+        let jobs = self.due_jobs();
+        self.stats
+            .oi_symbols_lagging
+            .store(self.lagging() as u64, Ordering::Relaxed);
+        let failed = AtomicU32::new(0);
+        let work =
+            futures_util::stream::iter(jobs).for_each_concurrent(self.cfg.concurrency, |symbol| {
+                let failed = &failed;
+                async move {
+                    if let Err(e) = self.fetch_symbol(&symbol, cancel).await {
+                        if is_cancelled(&e) {
+                            return;
+                        }
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        if is_invalid_symbol(&e) {
+                            tracing::debug!(symbol, "open interest: symbol unknown to the endpoint");
+                        } else {
+                            tracing::warn!(symbol, error = %format!("{e:#}"), "open interest: request failed");
+                        }
+                    } else if self.plan(&symbol).is_none() {
+                        // Counted at the time of the event, so the
+                        // heartbeat shows the open rest of the pass.
+                        stats::dec(&self.stats.oi_symbols_lagging);
+                    }
+                }
+            });
+        tokio::select! {
+            () = cancel.cancelled() => None,
+            () = work => Some(failed.load(Ordering::Relaxed)),
         }
     }
 
@@ -250,12 +355,60 @@ impl OiCollector {
                 return Ok(());
             }
         }
+        let now = now_ms();
         match (plan, newest) {
-            (_, Some(ts)) => self.set_head(symbol, ts),
-            // An empty page of an old range: Binance has no data there (for
-            // example a young symbol). Continue after the range.
-            (OiPlan::Range { end_ms, .. }, None) => self.set_head(symbol, end_ms),
-            (OiPlan::Latest { .. }, None) => {}
+            // The live request is sent again at the next poll time, also
+            // when Binance has not published the new point yet.
+            (OiPlan::Latest { .. }, _) => {
+                if let Some(ts) = newest {
+                    self.set_head(symbol, ts);
+                }
+                let next_poll = now + ms_until_next_poll(now, self.offset_ms());
+                self.set_not_before(symbol, next_poll - POLL_SLACK_MS);
+            }
+            (OiPlan::Range { .. }, Some(ts)) => {
+                self.set_head(symbol, ts);
+                locked(&self.empty_pages).remove(symbol);
+            }
+            (
+                OiPlan::Range {
+                    start_ms, end_ms, ..
+                },
+                None,
+            ) => {
+                let answers = self.note_empty(symbol, start_ms);
+                let onboard = self.universe.borrow().onboard_ms.get(symbol).copied();
+                match judge_empty_page(end_ms, onboard, answers, now) {
+                    EmptyPage::Skip => {
+                        if onboard.is_some_and(|listed| listed > end_ms) {
+                            tracing::debug!(
+                                symbol,
+                                end_ms,
+                                "open interest: range before the listing skipped"
+                            );
+                        } else {
+                            tracing::warn!(
+                                symbol,
+                                start_ms,
+                                end_ms,
+                                answers,
+                                "open interest: range stays empty; skipped"
+                            );
+                        }
+                        self.set_head(symbol, end_ms);
+                        locked(&self.empty_pages).remove(symbol);
+                    }
+                    EmptyPage::RetryAt(at_ms) => {
+                        tracing::info!(
+                            symbol,
+                            start_ms,
+                            answers,
+                            "open interest: empty page; asked again later"
+                        );
+                        self.set_not_before(symbol, at_ms);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -352,5 +505,127 @@ mod tests {
         assert_eq!(ms_until_next_poll(T + 15_000, 15_000), 300_000);
         // 12:03:00 -> 12:05:15.
         assert_eq!(ms_until_next_poll(T + 180_000, 15_000), 135_000);
+    }
+
+    /// A collector for one symbol against a local server that answers each
+    /// request with `body`.
+    async fn collector_with(
+        body: &'static str,
+        head: Option<i64>,
+        universe: Universe,
+    ) -> (
+        OiCollector,
+        crate::test_http::FixedServer,
+        mpsc::Receiver<Row>,
+        watch::Sender<Arc<Universe>>,
+    ) {
+        let server = crate::test_http::FixedServer::start(body).await;
+        #[expect(deprecated, reason = "the same provider as in main")]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+        let stats = Arc::new(Stats::default());
+        let binance = crate::config::BinanceCfg {
+            rest_base: server.base.clone(),
+            ..crate::config::BinanceCfg::default()
+        };
+        let rest = Arc::new(
+            RestClient::new(&binance, &crate::config::RestCfg::default(), stats.clone())
+                .expect("client"),
+        );
+        let (rows, rows_rx) = mpsc::channel(1_000);
+        let (tx, universe_rx) = watch::channel(Arc::new(universe));
+        let heads = head
+            .map(|h| HashMap::from([("BTCUSDT".to_owned(), h)]))
+            .unwrap_or_default();
+        let collector = OiCollector::new(OiCfg::default(), rest, rows, universe_rx, stats, heads);
+        (collector, server, rows_rx, tx)
+    }
+
+    fn btc_universe() -> Universe {
+        Universe {
+            active: ["BTCUSDT".to_owned()].into(),
+            ..Universe::default()
+        }
+    }
+
+    /// Oracle: spec-anchored — OCR finding oi.rs:195: right after a
+    /// 5-minute mark Binance has not published the new point yet. A symbol
+    /// whose live request got no new point must not be asked again in the
+    /// next pass (the fill of other symbols repeats the pass each second);
+    /// it waits for the next poll time. Before the fix each pass sent one
+    /// more request.
+    #[tokio::test]
+    async fn a_live_request_is_not_repeated_in_the_next_pass() {
+        // Up to date at the previous mark: the plan is `Latest`.
+        let head = newest_grid_point(now_ms()) - OI_STEP_MS;
+        let (collector, server, _rows, _tx) =
+            collector_with("[]", Some(head), btc_universe()).await;
+        let cancel = CancellationToken::new();
+        assert_eq!(collector.pass(&cancel).await, Some(0));
+        assert_eq!(collector.pass(&cancel).await, Some(0));
+        assert_eq!(server.hits(), 1, "one live request per poll time");
+        assert_eq!(collector.head("BTCUSDT"), Some(head));
+    }
+
+    /// Oracle: spec-anchored — OCR finding oi.rs:257 and the module
+    /// invariant "the newest stored point is the point up to which the
+    /// series is complete": an empty page of an old range for a symbol
+    /// that traded in that range is no proof that the range has no data.
+    /// The head must stay; skipping 500 points would leave a hole that
+    /// Binance cannot fill after 30 days.
+    #[tokio::test]
+    async fn an_empty_range_page_of_a_traded_symbol_keeps_the_head() {
+        let (collector, server, _rows, _tx) = collector_with("[]", None, btc_universe()).await;
+        assert!(matches!(
+            collector.plan("BTCUSDT"),
+            Some(OiPlan::Range { .. })
+        ));
+        let cancel = CancellationToken::new();
+        assert_eq!(collector.pass(&cancel).await, Some(0));
+        assert_eq!(collector.head("BTCUSDT"), None, "no skip without proof");
+        // The page is asked again later, not in each pass.
+        assert_eq!(collector.pass(&cancel).await, Some(0));
+        assert_eq!(server.hits(), 1);
+    }
+
+    /// Oracle: spec-anchored — a symbol that was listed after the page has
+    /// no data there (Binance API docs: `onboardDate`), so the fill
+    /// continues after the page at once.
+    #[tokio::test]
+    async fn an_empty_range_page_before_the_listing_is_skipped() {
+        let mut universe = btc_universe();
+        universe
+            .onboard_ms
+            .insert("BTCUSDT".to_owned(), now_ms() - DAY_MS);
+        let (collector, _server, _rows, _tx) = collector_with("[]", None, universe).await;
+        let Some(OiPlan::Range { end_ms, .. }) = collector.plan("BTCUSDT") else {
+            panic!("expected a range plan");
+        };
+        let cancel = CancellationToken::new();
+        assert_eq!(collector.pass(&cancel).await, Some(0));
+        assert_eq!(collector.head("BTCUSDT"), Some(end_ms));
+    }
+
+    /// Oracle: spec-anchored — rule of `judge_empty_page`: a page of a
+    /// symbol that traded then is skipped only after the third empty
+    /// answer; before that it is asked again after 5 minutes.
+    #[test]
+    fn an_empty_page_is_skipped_after_three_answers() {
+        let end = T + 499 * OI_STEP_MS;
+        let now = T + 40 * DAY_MS;
+        let listed = Some(T - DAY_MS);
+        assert_eq!(
+            judge_empty_page(end, listed, 1, now),
+            EmptyPage::RetryAt(now + 300_000)
+        );
+        assert_eq!(
+            judge_empty_page(end, None, 2, now),
+            EmptyPage::RetryAt(now + 300_000)
+        );
+        assert_eq!(judge_empty_page(end, listed, 3, now), EmptyPage::Skip);
+        assert_eq!(
+            judge_empty_page(end, Some(end + 1), 1, now),
+            EmptyPage::Skip
+        );
     }
 }

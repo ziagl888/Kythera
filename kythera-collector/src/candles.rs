@@ -280,12 +280,20 @@ impl CandleReconciler {
                 )
                 .await?;
             let candles = parse_klines_rest(symbol, iv, &body, closed_before)?;
-            // Binance has no candle in the requested range (for example a
-            // symbol younger than the backfill depth returns later candles,
-            // an empty answer means there is nothing up to now).
-            let new_head = candles
-                .last()
-                .map_or_else(|| last_closed_open(closed_before, iv.ms()), |c| c.open_ms);
+            // A symbol younger than the backfill depth returns later
+            // candles; the head then moves to them. An empty answer is no
+            // proof that Binance has no candle up to now (the plan asks only
+            // when a closed candle is missing): the head stays, and the next
+            // pass asks again.
+            let Some(new_head) = candles.last().map(|c| c.open_ms) else {
+                tracing::debug!(
+                    symbol,
+                    tf = iv.code(),
+                    start_ms = plan.start_ms,
+                    "candles: empty klines answer; the next pass asks again"
+                );
+                return Ok(false);
+            };
             for candle in candles {
                 if self.rows.send(Row::Candle(candle)).await.is_err() {
                     return Ok(false);
@@ -400,5 +408,49 @@ mod tests {
         assert_eq!(heads.head("BTCUSDT", m5()), Some(t + M5));
         // Other symbols and intervals are independent.
         assert_eq!(heads.head("ETHUSDT", m5()), None);
+    }
+
+    /// Oracle: spec-anchored — OCR finding candles.rs:288 and the module
+    /// invariant "the head only moves forward": an empty `klines` answer
+    /// for a series that misses closed candles proves nothing (a short
+    /// outage of Binance can send `[]`). The head must stay, so that the
+    /// next pass asks again. Moving it would leave a hole for good.
+    #[tokio::test]
+    async fn an_empty_klines_answer_does_not_move_the_head() {
+        let server = crate::test_http::FixedServer::start("[]").await;
+        #[expect(deprecated, reason = "the same provider as in main")]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+        let stats = Arc::new(Stats::default());
+        let binance = crate::config::BinanceCfg {
+            rest_base: server.base.clone(),
+            ..crate::config::BinanceCfg::default()
+        };
+        let rest = Arc::new(
+            RestClient::new(&binance, &crate::config::RestCfg::default(), stats.clone())
+                .expect("client"),
+        );
+        // Head: 2 hours behind the newest closed candle.
+        let now = now_ms();
+        let head = last_closed_open(now - 20_000, M5) - 24 * M5;
+        let mut tracker = HeadTracker::default();
+        tracker.advance("BTCUSDT", m5(), head);
+        let (rows, _rows_rx) = mpsc::channel(16);
+        let (_tx, universe) = watch::channel(Arc::new(Universe::default()));
+        let reconciler = CandleReconciler {
+            cfg: CandlesCfg::default(),
+            rest,
+            heads: Arc::new(Mutex::new(tracker)),
+            rows,
+            universe,
+            stats,
+        };
+        let done = reconciler
+            .fill_series("BTCUSDT", m5(), &CancellationToken::new())
+            .await
+            .expect("fill");
+        assert!(!done, "the series is not complete");
+        assert_eq!(lock(&reconciler.heads).head("BTCUSDT", m5()), Some(head));
+        assert!(server.hits() >= 1);
     }
 }
