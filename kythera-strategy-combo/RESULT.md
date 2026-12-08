@@ -31,3 +31,35 @@ Do not tune on these months and run again. Only data from December 2026 on is ne
 - PAXGUSDT (a gold token) is not on the exclusion list.
 - The code estimates quote volume as close times base volume.
 - The old detector is a close copy, not an exact copy.
+
+### The test covers only a part of the old indicators
+
+The task asked for all indicators of the old system. The code does not have all of them.
+"Failed" is a result for this set only. The pre-registration fixed the set before the run.
+
+| Old indicator | Missing in this test |
+|---|---|
+| High-volume nodes | All three |
+| ATR | 9 and 21 |
+| Donchian | 4, 10, 12 and 15, and the middle line |
+| EMA | 7, 34, 50, 89 and 99. 12 and 26 are used only inside MACD |
+| SMA | 7, 10, 25, 99 and 100. 20 is used only as the middle Bollinger band |
+| WMA | 7, 9, 12, 26, 34, 50, 55, 89 and 200 |
+| SMMA | 10, 25, 50, 100 and 200 |
+| KAMA | 7, 12, 26, 34, 50, 89 and 99 |
+| Fibonacci extensions | All three. A range position replaces the Fibonacci levels |
+
+The rule search tests only the conditions of the pre-registration.
+Many of the computed indicators are inputs of the model only.
+
+### Other limits
+
+- The 100 % exposure limit holds only at entry. After losses, open positions can be larger than the equity.
+  The run did not measure how often this occurred.
+- The 20736 rule scores are variants times windows. Each score is also taken and selected per regime state.
+  The four definitions have 13 states. So the search compared up to 269568 values.
+- Trades per procedure, in the order of the table: 2022, 1929, 2011, 2442 and 2559. The criterion needs 100.
+- The long and short figures count closed trades only. So they do not add up to the total.
+- A trade that stops or reaches its target can still get a funding payment at the end of that 15-minute bar.
+  The price for a funding payment can be up to 15 minutes late.
+- The exclusion list also removes DEFIUSDT, EURUSDT and GBPUSDT. The pre-registration does not name them.

@@ -64,6 +64,7 @@ fn costs(multiplier: f64) -> Costs {
 }
 
 /// One symbol of the universe at one 4-hour close.
+#[derive(Clone)]
 pub struct Row {
     pub time: i64,
     pub symbol: usize,
@@ -521,4 +522,261 @@ pub fn build(root: &Path, end: i64) -> Result<Table> {
         closes,
         members: market.len(),
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A temporary data root.
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new(name: &str, excluded: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("kythera-combo-{name}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("excluded_symbols.txt"), excluded).unwrap();
+            Self(path)
+        }
+
+        /// One bar per 4 hours in `[from, to)`, in the last 15 minutes of each
+        /// step. The price is 100 before `jump` and `after` from then on.
+        fn klines(&self, symbol: &str, volume: f64, dates: [&str; 3], after: f64) {
+            let [from, to, jump] = dates.map(|d| date_ms(d).unwrap());
+            let mut csv = String::new();
+            let mut time = from + H4_MS - b_len();
+            while time < to {
+                let c = if time < jump { 100.0 } else { after };
+                writeln!(csv, "{time},{c},{},{},{c},{volume}", c + 1.0, c - 1.0).unwrap();
+                time += H4_MS;
+            }
+            let dir = Dataset::Klines15m.local_dir(&self.0).join(symbol);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = std::fs::File::create(dir.join("all.zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("all.csv", options).unwrap();
+            zip.write_all(csv.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            // A leftover folder in the temporary directory does no harm.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An emptied table and row from a real build. Tests fill in what they
+    /// need, so a new field does not break them.
+    pub(crate) fn blank() -> (Table, Row) {
+        let root = Root::new("blank", "");
+        let dates = ["2020-01-01", "2020-07-03", "2020-01-01"];
+        root.klines("BTCUSDT", 1.0, dates, 100.0);
+        let mut table = build(&root.0, date_ms("2020-07-03").unwrap()).unwrap();
+        let mut row = table.rows[0].clone();
+        row.time = 0;
+        row.symbol = 0;
+        row.volume = 1.0;
+        row.long = Flags::default();
+        row.short = Flags::default();
+        row.regime = [0; 4];
+        row.features = [0.0; ROW_FEATURES];
+        row.trades = [None; KINDS];
+        row.stressed = [0.0; KINDS];
+        table.rows.clear();
+        (table, row)
+    }
+
+    /// A closed trade from price 100 with an entry cost of 0.1 %.
+    pub(crate) fn trade(entry_time: i64, exit_time: i64, net: f64) -> Trade {
+        Trade {
+            entry_time,
+            exit_time,
+            entry_price: 100.0,
+            entry_cost: 0.001,
+            net,
+            open_at_end: false,
+        }
+    }
+
+    #[test]
+    fn build_ranks_the_universe_and_sets_regimes_and_costs() {
+        let root = Root::new("universe", "TSLAUSDT\n");
+        let end = date_ms("2020-08-01").unwrap();
+        // BTC stays flat. The coins jump above their average before July.
+        let flat = ["2020-01-01", "2020-08-01", "2020-08-01"];
+        let coin = ["2020-01-01", "2020-08-01", "2020-06-20"];
+        root.klines("BTCUSDT", 1_000.0, flat, 100.0);
+        for n in 1..=30 {
+            let mut dates = coin;
+            if n == 5 {
+                // Leaves the exchange in the test month. It stays in.
+                dates[1] = "2020-07-10";
+            }
+            root.klines(&format!("C{n:02}USDT"), f64::from(500 - n), dates, 101.0);
+        }
+        // Larger than all others, but not allowed.
+        root.klines("EURUSDT", 5_000.0, coin, 101.0);
+        root.klines("TSLAUSDT", 6_000.0, coin, 101.0);
+        let young = ["2020-05-01", "2020-08-01", "2020-06-20"];
+        root.klines("NEWUSDT", 7_000.0, young, 101.0);
+
+        let table = build(&root.0, end).unwrap();
+        // Rows carry the mean daily quote volume: six bars of price x volume.
+        let btc = 1_000;
+        let key = |r: &Row| {
+            let flat = r.volume / 600.0;
+            if (flat - 1_000.0).abs() < 0.5 {
+                btc
+            } else {
+                (r.volume / 606.0).round() as i32
+            }
+        };
+        let seen: BTreeSet<i32> = table.rows.iter().map(key).collect();
+        // BTC and C01 to C29. C30 is number 31.
+        let expected: BTreeSet<i32> = (471..=499).chain([btc]).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(table.members, 30);
+
+        let first = date_ms("2020-07-01").unwrap();
+        assert_eq!(table.rows[0].time, first);
+        assert!(table.rows.iter().all(|r| r.time < end));
+        let gone = table.rows.iter().filter(|r| key(r) == 495);
+        assert_eq!(
+            gone.map(|r| r.time).max(),
+            Some(date_ms("2020-07-10").unwrap())
+        );
+
+        // R1: BTC calm, not above its average. R2: most coins above theirs.
+        // R3: no clear state.
+        assert!(table.rows.iter().all(|r| r.regime == [0, 0, 2, 4]));
+        // A flat trade pays the costs of both sides, and twice as much.
+        let r = table.rows.iter().find(|r| key(r) == btc).unwrap();
+        assert!((r.trades[0].unwrap().net + 0.011).abs() < 1e-12);
+        assert!((r.stressed[0] + 0.022).abs() < 1e-12);
+    }
+
+    #[test]
+    fn turnover_needs_90_days_of_age_and_sums_30_days() {
+        let m = 200 * DAY_MS;
+        let bar = |open_time| Bar {
+            open_time,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 2.0,
+            volume: 3.0,
+        };
+        let bars = |first| {
+            [
+                bar(first),
+                bar(m - 30 * DAY_MS - 1),
+                bar(m - 30 * DAY_MS),
+                bar(m - 1),
+                bar(m),
+            ]
+        };
+        assert_eq!(turnover(&bars(m - 90 * DAY_MS), &[m]), [12.0]);
+        assert_eq!(turnover(&bars(m - 90 * DAY_MS + 1), &[m]), [0.0]);
+    }
+
+    fn day(i: usize, close: f64, half_range: f64) -> H4 {
+        H4 {
+            close_time: (i as i64 + 1) * DAY_MS,
+            high: close + half_range,
+            low: close - half_range,
+            close,
+            volume: 1.0,
+        }
+    }
+
+    #[test]
+    fn r1_is_trend_times_volatility() {
+        let mut days: Vec<H4> = (0..300).map(|i| day(i, 100.0 + i as f64, 1.0)).collect();
+        days.push(day(300, 400.0, 30.0));
+        days.push(day(301, 100.0, 30.0));
+        days.extend((302..450).map(|i| day(i, 100.0, 1.0)));
+        let states: Vec<u8> = regime_trend_volatility(&days).into_values().collect();
+        // Up and calm, up and volatile, down and volatile, down and calm.
+        assert_eq!(
+            (states[299], states[300], states[301], states[449]),
+            (2, 3, 1, 0)
+        );
+        // No state changes when later days arrive.
+        let cut: Vec<u8> = regime_trend_volatility(&days[..301])
+            .into_values()
+            .collect();
+        assert_eq!(cut, states[..301]);
+    }
+
+    #[test]
+    fn r2_splits_the_breadth_at_40_and_60_percent() {
+        // On day `d`, `d` of the five universe symbols are above their average.
+        let symbol = |s: usize| -> Vec<H4> {
+            (0..6)
+                .map(|d| day(d, if d > 0 && s < d { 101.0 } else { 99.0 }, 1.0))
+                .map(|mut b| {
+                    if b.close_time == DAY_MS {
+                        b.close = 100.0;
+                    }
+                    b
+                })
+                .collect()
+        };
+        let mut daily: Vec<Vec<H4>> = (0..5).map(symbol).collect();
+        // A symbol outside the universe does not count.
+        daily.push(symbol(0));
+        let names: Vec<String> = (0..6).map(|i| i.to_string()).collect();
+        let universe = vec![names[..5].to_vec()];
+        let out = regime_breadth(&daily, &names, &[DAY_MS], &universe, 7 * DAY_MS);
+        // Shares of 0, 20, 40, 60, 80 and 100 %.
+        let states: Vec<u8> = out.into_values().collect();
+        assert_eq!(states, [0, 0, 1, 1, 2, 2]);
+    }
+
+    #[test]
+    fn r3_names_the_five_states_at_4_hour_closes() {
+        let mut bars: Vec<Bar> = Vec::new();
+        let mut close = 100.0;
+        // Normal, quiet, quiet rise, quiet fall, wide ranges.
+        let phases = [
+            (1_008, 0.0, 2.0),
+            (208, 0.0, 0.05),
+            (64, 0.2, 0.05),
+            (64, -0.2, 0.05),
+            (64, 0.0, 10.0),
+        ];
+        let mut ends = Vec::new();
+        for (n, step, half) in phases {
+            for _ in 0..n {
+                close += step;
+                bars.push(Bar {
+                    open_time: bars.len() as i64 * b_len(),
+                    open: close,
+                    high: close + half,
+                    low: close - half,
+                    close,
+                    volume: 1.0,
+                });
+            }
+            ends.push(bars.len() as i64 * b_len());
+        }
+        let out = regime_old_detector(&bars);
+        assert!(out.keys().all(|t| t % H4_MS == 0));
+        let states: Vec<u8> = ends.iter().map(|t| out[t]).collect();
+        assert_eq!(states, [4, 2, 0, 1, 3]);
+    }
 }
