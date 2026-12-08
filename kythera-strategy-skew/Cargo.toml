@@ -1,0 +1,19 @@
+[package]
+name = "kythera-strategy-skew"
+version = "0.1.0"
+description = "Weekly cross-sectional realized-skewness strategy and its pre-registered test"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+kythera-backtest = { path = "../kythera-backtest", version = "0.1.0" }
+kythera-history = { path = "../kythera-history", version = "0.1.0" }
+
+[dev-dependencies]
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }

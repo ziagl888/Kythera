@@ -1,0 +1,13 @@
+[package]
+name = "kythera-backtest"
+version = "0.1.0"
+description = "Strategy interface and portfolio simulation for Kythera V2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

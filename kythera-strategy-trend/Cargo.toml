@@ -1,0 +1,16 @@
+[package]
+name = "kythera-strategy-trend"
+version = "0.1.0"
+description = "Daily moving-average trend following on large coins and its pre-registered test"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+kythera-backtest = { path = "../kythera-backtest", version = "0.1.0" }
+kythera-history = { path = "../kythera-history", version = "0.1.0" }

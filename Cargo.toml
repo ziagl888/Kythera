@@ -1,6 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["kythera-collector"]
+members = [
+    "kythera-backtest",
+    "kythera-collector",
+    "kythera-history",
+    "kythera-strategy-combo",
+    "kythera-strategy-edge",
+    "kythera-strategy-fade",
+    "kythera-strategy-skew",
+    "kythera-strategy-trend",
+]
 
 [workspace.package]
 edition = "2024"
