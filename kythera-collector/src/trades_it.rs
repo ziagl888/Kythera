@@ -132,3 +132,15 @@ async fn a_jump_in_the_answer_is_reported() {
     assert_eq!(stats.snapshot().whale_backfill_failed, 1);
     assert!(drain(&mut rows).is_empty());
 }
+
+/// Oracle: spec-anchored — AK6: the server answers ids from 11 on, the range
+/// 5 to 9 is below them. One request, no repeat of the same page.
+#[tokio::test]
+async fn a_page_without_progress_ends_the_reload() {
+    let server = FixedServer::start(PAGE).await;
+    let (task, _rows) = backfill(server.base.clone());
+    let cancel = CancellationToken::new();
+    let error = task.load(&hole(5, 9), &cancel).await.expect_err("no 5");
+    assert!(error.to_string().contains("no trade 5"), "{error:#}");
+    assert!(server.hits() <= 1);
+}

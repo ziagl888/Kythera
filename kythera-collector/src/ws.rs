@@ -423,18 +423,27 @@ impl Conn {
         match cmd {
             Some(ConnCmd::Subscribe(list)) => {
                 self.streams.extend(list.iter().cloned());
+                // A trade that was in flight at the unsubscribe can have
+                // brought the old id back.
+                self.forget_trades(&list);
                 Some(("SUBSCRIBE", list))
             }
             Some(ConnCmd::Unsubscribe(list)) => {
                 for s in &list {
                     self.streams.remove(s);
-                    if let Some(symbol) = s.strip_suffix(AGG_TRADE_SUFFIX) {
-                        self.trades.forget(&symbol.to_uppercase());
-                    }
                 }
+                self.forget_trades(&list);
                 Some(("UNSUBSCRIBE", list))
             }
             Some(ConnCmd::Close) | None => None,
+        }
+    }
+
+    fn forget_trades(&mut self, streams: &[String]) {
+        for stream in streams {
+            if let Some(symbol) = stream.strip_suffix(AGG_TRADE_SUFFIX) {
+                self.trades.forget(&symbol.to_uppercase());
+            }
         }
     }
 

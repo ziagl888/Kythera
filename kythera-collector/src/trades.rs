@@ -161,6 +161,7 @@ impl TradeBackfill {
                     cancel,
                 )
                 .await?;
+            let asked = from;
             for trade in parse_agg_trades_rest(&hole.symbol, &body)? {
                 if trade.agg_id > hole.last_id {
                     break;
@@ -177,6 +178,9 @@ impl TradeBackfill {
             }
             if from > hole.last_id {
                 return Ok(());
+            }
+            if from == asked {
+                bail!("the answer has no trade {from}");
             }
         }
         bail!("more than {MAX_PAGES} pages; loaded up to id {}", from - 1);
