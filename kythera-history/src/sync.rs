@@ -145,7 +145,7 @@ fn matches(path: &Path, checksum_path: &Path) -> bool {
 }
 
 /// Returns `true` when the file was downloaded, `false` when it was there.
-async fn fetch_file(client: &Client, key: &str, dir: &Path) -> Result<bool> {
+async fn fetch_file(client: &Client, base: &str, key: &str, dir: &Path) -> Result<bool> {
     let name = key.rsplit('/').next().context("key without a name")?;
     // On Windows these characters could leave the symbol directory.
     if name.contains(['\\', ':']) || name.contains("..") {
@@ -159,7 +159,7 @@ async fn fetch_file(client: &Client, key: &str, dir: &Path) -> Result<bool> {
             return Ok(false);
         }
     }
-    let url = format!("{FILE_BASE}/{key}");
+    let url = format!("{base}/{key}");
     let sum = String::from_utf8(get(client, &format!("{url}.CHECKSUM"), &[]).await?)?;
     let expected = expected_hash(&sum).context("unreadable checksum file")?;
     let data = get(client, &url, &[]).await?;
@@ -227,7 +227,7 @@ pub async fn sync(options: &Options) -> Result<Summary> {
         let (client, permits) = (client.clone(), permits.clone());
         downloads.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let result = fetch_file(&client, &key, &dir).await;
+            let result = fetch_file(&client, FILE_BASE, &key, &dir).await;
             (key, result)
         });
     }
@@ -249,7 +249,140 @@ pub async fn sync(options: &Options) -> Result<Summary> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::test_dir::TestDir;
+
+    const KEY: &str = "data/x/BTCUSDT-15m-2021-01.zip";
+    const NAME: &str = "BTCUSDT-15m-2021-01.zip";
+
+    /// Local HTTP server. It answers the file and its checksum and records
+    /// the requested paths.
+    fn server(data: &'static [u8], checksum: String) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let body = if path.ends_with(".CHECKSUM") {
+                    checksum.as_bytes()
+                } else {
+                    data
+                };
+                seen.lock().unwrap().push(path);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        (base, requests)
+    }
+
+    fn local_client() -> Client {
+        // Installs the TLS provider; the test client must not use a proxy.
+        client().unwrap();
+        Client::builder().no_proxy().build().unwrap()
+    }
+
+    fn checksum_line(data: &[u8]) -> String {
+        format!("{}  {NAME}\n", sha256_hex(data))
+    }
+
+    #[test]
+    fn matches_needs_both_files_and_the_same_hash() {
+        let dir = TestDir::new("matches");
+        let (file, sum) = (dir.path().join("f"), dir.path().join("f.CHECKSUM"));
+        assert!(!matches(&file, &sum));
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(!matches(&file, &sum));
+        std::fs::write(&sum, checksum_line(b"abc")).unwrap();
+        assert!(matches(&file, &sum));
+        std::fs::write(&sum, sha256_hex(b"abc").to_uppercase()).unwrap();
+        assert!(matches(&file, &sum));
+        std::fs::write(&sum, checksum_line(b"abd")).unwrap();
+        assert!(!matches(&file, &sum));
+        std::fs::write(&sum, "<html>").unwrap();
+        assert!(!matches(&file, &sum));
+    }
+
+    #[tokio::test]
+    async fn a_verified_file_is_skipped_and_a_broken_one_loads_again() {
+        let dir = TestDir::new("skip");
+        let target = dir.path().join("BTCUSDT");
+        let (base, requests) = server(b"payload", checksum_line(b"payload"));
+        let client = local_client();
+        let count = || requests.lock().unwrap().len();
+
+        assert!(fetch_file(&client, &base, KEY, &target).await.unwrap());
+        assert_eq!(std::fs::read(target.join(NAME)).unwrap(), b"payload");
+        assert!(target.join(format!("{NAME}.CHECKSUM")).is_file());
+        assert!(!target.join(format!("{NAME}.part")).exists());
+        assert_eq!(count(), 2);
+
+        assert!(!fetch_file(&client, &base, KEY, &target).await.unwrap());
+        assert_eq!(count(), 2, "a verified file needs no request");
+
+        std::fs::write(target.join(NAME), b"broken").unwrap();
+        assert!(fetch_file(&client, &base, KEY, &target).await.unwrap());
+        assert_eq!(std::fs::read(target.join(NAME)).unwrap(), b"payload");
+        assert_eq!(count(), 4);
+
+        std::fs::remove_file(target.join(format!("{NAME}.CHECKSUM"))).unwrap();
+        assert!(fetch_file(&client, &base, KEY, &target).await.unwrap());
+        assert_eq!(count(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_checksum_mismatch_stores_nothing() {
+        let dir = TestDir::new("mismatch");
+        let client = local_client();
+        let (base, _) = server(b"payload", checksum_line(b"other"));
+
+        let new = dir.path().join("new");
+        let error = fetch_file(&client, &base, KEY, &new).await.unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"), "{error}");
+        assert!(!new.exists());
+
+        // An older file stays as it is.
+        let old = dir.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(NAME), b"older").unwrap();
+        assert!(fetch_file(&client, &base, KEY, &old).await.is_err());
+        assert_eq!(std::fs::read(old.join(NAME)).unwrap(), b"older");
+        assert!(!old.join(format!("{NAME}.CHECKSUM")).exists());
+
+        let (html, _) = server(b"payload", "<html>".to_owned());
+        let error = fetch_file(&client, &html, KEY, &new).await.unwrap_err();
+        assert!(error.to_string().contains("unreadable checksum"), "{error}");
+        assert!(!new.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unsafe_file_name_is_refused_without_a_request() {
+        let dir = TestDir::new("unsafe");
+        let (base, requests) = server(b"payload", checksum_line(b"payload"));
+        for key in ["a/..", "a/C:x.zip", "a/b\\c.zip"] {
+            let result = fetch_file(&local_client(), &base, key, dir.path()).await;
+            assert!(result.is_err(), "{key}");
+        }
+        assert!(requests.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn month_filter_and_listing_tags() {

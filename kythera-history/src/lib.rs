@@ -19,6 +19,36 @@ pub mod time_util;
 
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod test_dir {
+    use std::path::{Path, PathBuf};
+
+    /// Empty directory below the temporary directory, removed on drop.
+    pub struct TestDir(PathBuf);
+
+    impl TestDir {
+        pub fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "kythera-history-test-{}-{name}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 /// Written below the data root after a full sync without a failed file.
 /// Its content is `N symbols from YYYY-MM`.
 pub const SYNC_STATUS: &str = "sync_complete.txt";

@@ -157,7 +157,129 @@ pub fn load_market(root: &Path, symbols: &[String], from: i64, to: i64) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
+    use crate::test_dir::TestDir;
+
+    /// 2021-01-01 00:00 UTC.
+    const T0: i64 = 1_609_459_200_000;
+    const BAR: i64 = 900_000;
+
+    fn write_zip(root: &Path, dataset: Dataset, symbol: &str, name: &str, csv: &str) {
+        let dir = dataset.local_dir(root).join(symbol);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(dir.join(name)).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("data.csv", options).unwrap();
+        zip.write_all(csv.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    /// One traded kline row, `i` bars after [`T0`].
+    fn kline(i: i64, price: f64) -> String {
+        format!("{},{price},0,0,{},5,0\n", T0 + i * BAR, price + 0.5)
+    }
+
+    #[test]
+    fn load_market_reads_the_archive_files() {
+        let dir = TestDir::new("market");
+        let root = dir.path();
+        let klines = Dataset::Klines15m;
+        // The later month holds the earlier name order on purpose.
+        write_zip(
+            root,
+            klines,
+            "AAAUSDT",
+            "b-2021-02.zip",
+            &(kline(2, 12.0) + &kline(3, 13.0)),
+        );
+        write_zip(
+            root,
+            klines,
+            "AAAUSDT",
+            "a-2021-01.zip",
+            &format!("open_time,open\n{}{}", kline(1, 11.0), kline(0, 10.0)),
+        );
+        std::fs::write(
+            klines
+                .local_dir(root)
+                .join("AAAUSDT/a-2021-01.zip.CHECKSUM"),
+            "not a zip",
+        )
+        .unwrap();
+        write_zip(root, klines, "BBBUSDT", "a-2021-01.zip", &kline(1, 20.0));
+        // Only data after the range: the symbol is left out.
+        write_zip(root, klines, "CCCUSDT", "a-2021-01.zip", &kline(9, 30.0));
+        write_zip(
+            root,
+            Dataset::Funding,
+            "AAAUSDT",
+            "f-2021-01.zip",
+            &format!(
+                "calc_time,funding_interval_hours,last_funding_rate\n{},8,0.001\n{},8,-0.002\n{},8,0.003\n",
+                T0 + 2 * BAR,
+                T0 + BAR,
+                T0 + 3 * BAR
+            ),
+        );
+
+        // `[from, to)`: bar 0 is before, bar 3 is at the end.
+        let (from, to) = (T0 + BAR, T0 + 3 * BAR);
+        let bars = read_bars(root, klines, "AAAUSDT", from, to).unwrap();
+        assert_eq!(
+            bars.iter()
+                .map(|b| (b.open_time, b.open, b.close, b.volume))
+                .collect::<Vec<_>>(),
+            [(T0 + BAR, 11.0, 11.5, 5.0), (T0 + 2 * BAR, 12.0, 12.5, 5.0)]
+        );
+
+        let symbols: Vec<String> = ["BBBUSDT", "CCCUSDT", "AAAUSDT", "NONEUSDT"]
+            .map(str::to_owned)
+            .to_vec();
+        let market = load_market(root, &symbols, from, to).unwrap();
+        assert_eq!(market.len(), 2);
+        assert_eq!(market.bar_ms(), BAR);
+        assert_eq!(market.data_end(), Some(to));
+        let view = market.view(to);
+        let a = view.symbol(0);
+        assert_eq!(a.symbol, "AAAUSDT");
+        assert_eq!(a.bars, bars);
+        assert_eq!(
+            a.funding,
+            [
+                Funding {
+                    time: T0 + BAR,
+                    rate: -0.002
+                },
+                Funding {
+                    time: T0 + 2 * BAR,
+                    rate: 0.001
+                }
+            ]
+        );
+        let b = view.symbol(1);
+        assert_eq!((b.symbol, b.bars.len(), b.funding.len()), ("BBBUSDT", 1, 0));
+    }
+
+    #[test]
+    fn a_bad_archive_file_stops_the_load() {
+        let dir = TestDir::new("bad");
+        let root = dir.path();
+        let klines = Dataset::Klines15m;
+        let symbols = vec!["AAAUSDT".to_owned()];
+        write_zip(
+            root,
+            klines,
+            "AAAUSDT",
+            "a.zip",
+            &format!("{},1,1,1,1,1\n", T0 + 1),
+        );
+        assert!(load_market(root, &symbols, 0, i64::MAX).is_err());
+        std::fs::write(klines.local_dir(root).join("AAAUSDT/a.zip"), "no zip").unwrap();
+        assert!(load_market(root, &symbols, 0, i64::MAX).is_err());
+    }
 
     #[test]
     fn klines_with_and_without_header_skip_untraded_bars() -> Result<()> {
