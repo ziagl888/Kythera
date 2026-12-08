@@ -51,3 +51,7 @@ The signal lowered the drawdown and the return. The Sharpe ratio is almost the s
 - The data had a correction before the run, see `DATA.md`.
 - The costs are estimates.
 - The period was not fully blind, see `PREREGISTRATION.md`.
+- The daily quote volume is an approximation: close times base volume of each 15m candle. The code does not read the quote volume column of the archive. This applies to the universe ranking and to the slippage tiers. The effect was not measured.
+- After a late exit fill, later hourly marks can use the close from before the gap. This can distort the drawdown for a short time. The effect was not measured.
+- The `develop` mode reads older files from disk. It drops their rows before use.
+- The report pools the four registered phases into bull and bear. It has no value for each single phase.

@@ -294,6 +294,19 @@ fn excluded(root: &Path) -> Result<Vec<String>> {
     Ok(list)
 }
 
+/// The strategy, the strategy with doubled costs and the benchmark.
+fn runs_of(market: &Market, excluded: &[String], decisions: &[i64], end: i64) -> Runs {
+    let go = |signal: bool, multiplier: f64| {
+        let strategy = Trend::new(excluded.to_vec(), signal);
+        run(market, &strategy, decisions, end, &sim_config(multiplier))
+    };
+    Runs {
+        base: go(true, 1.0),
+        doubled: go(true, 2.0),
+        benchmark: go(false, 1.0),
+    }
+}
+
 /// Daily decisions in `[from, end)`, closed at `end`. Returns the report, the
 /// weekly rows as CSV and the universe of each month.
 fn simulate(root: &Path, from: i64, end: i64) -> Result<(String, String, String)> {
@@ -309,15 +322,7 @@ fn simulate(root: &Path, from: i64, end: i64) -> Result<(String, String, String)
         .map(|i| from + i * DAY_MS)
         .take_while(|&t| t < end)
         .collect();
-    let go = |signal: bool, multiplier: f64| {
-        let strategy = Trend::new(excluded.clone(), signal);
-        run(&market, &strategy, &decisions, end, &sim_config(multiplier))
-    };
-    let runs = Runs {
-        base: go(true, 1.0),
-        doubled: go(true, 2.0),
-        benchmark: go(false, 1.0),
-    };
+    let runs = runs_of(&market, &excluded, &decisions, end);
 
     let mut csv =
         String::from("week,net,benchmark,funding,costs,turnover,position_days,delisted\n");
@@ -416,8 +421,223 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
-    use kythera_backtest::Week as Period;
+    use kythera_backtest::{Bar, Series, Week as Period};
+
+    /// Weekly returns: the date of the first Monday and one value per week.
+    type Block<'a> = (&'a str, Vec<f64>);
+
+    /// One day with one position per week, and equity marks from the first one.
+    fn outcome(blocks: &[Block<'_>], marks: &[f64]) -> Outcome {
+        let mut weeks = Vec::new();
+        for (first, nets) in blocks {
+            for (i, &net) in nets.iter().enumerate() {
+                weeks.push(Period {
+                    decision_time: date_ms(first).unwrap() + i as i64 * 7 * DAY_MS,
+                    net,
+                    n_long: 1,
+                    ..Period::default()
+                });
+            }
+        }
+        let start = weeks[0].decision_time;
+        Outcome {
+            marks: marks
+                .iter()
+                .enumerate()
+                .map(|(i, &equity)| (start + i as i64 * DAY_MS, equity))
+                .collect(),
+            weeks,
+            ..Outcome::default()
+        }
+    }
+
+    /// `n` returns that alternate around `mean`.
+    fn around(mean: f64, spread: f64, n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|i| mean + if i % 2 == 0 { spread } else { -spread })
+            .collect()
+    }
+
+    /// 26 weeks in two years. The t statistic is `5 * mean / 0.01`.
+    fn two_years(mean: f64) -> [Block<'static>; 2] {
+        [
+            ("2022-01-03", around(mean, 0.01, 13)),
+            // The second half starts low, so the 26 values alternate.
+            ("2023-01-02", around(mean, -0.01, 13)),
+        ]
+    }
+
+    /// Runs with these weekly returns. The benchmark has a low Sharpe ratio.
+    fn runs(blocks: &[Block<'_>]) -> Runs {
+        Runs {
+            base: outcome(blocks, &[100.0, 90.0]),
+            doubled: outcome(blocks, &[]),
+            benchmark: outcome(&[("2022-01-03", around(0.001, 0.05, 26))], &[100.0, 90.0]),
+        }
+    }
+
+    /// The six "holds" cells and the verdict.
+    fn judged(runs: &Runs) -> ([bool; 6], bool) {
+        let text = report(runs).unwrap();
+        let holds = std::array::from_fn(|i| {
+            let row = text
+                .lines()
+                .find(|l| l.starts_with(&format!("| {} ", i + 1)))
+                .unwrap();
+            assert!(row.ends_with("| yes |") || row.ends_with("| NO |"), "{row}");
+            row.ends_with("| yes |")
+        });
+        let pass = text.contains("Verdict by the six points: PASS");
+        assert_ne!(pass, text.contains("Verdict by the six points: FAIL"));
+        (holds, pass)
+    }
+
+    /// All criteria hold except the one with this number.
+    fn only_fails(number: usize) -> ([bool; 6], bool) {
+        (std::array::from_fn(|i| i + 1 != number), false)
+    }
+
+    const ALL_HOLD: ([bool; 6], bool) = ([true; 6], true);
+
+    #[test]
+    fn criterion_1_needs_a_t_statistic_of_2() {
+        assert_eq!(judged(&runs(&two_years(0.00402))), ALL_HOLD); // t 2.01
+        assert_eq!(judged(&runs(&two_years(0.00398))), only_fails(1)); // t 1.99
+    }
+
+    #[test]
+    fn criterion_2_takes_the_weeks_from_2022_01_03() {
+        let with_late = |late: Vec<f64>| {
+            runs(&[
+                ("2020-01-06", around(0.03, 0.005, 13)),
+                ("2021-10-04", around(0.02, 0.005, 13)), // ends 2021-12-27
+                ("2022-01-03", late),
+            ])
+        };
+        assert_eq!(judged(&with_late(vec![-0.001; 13])), only_fails(2));
+        // Only the week of 2022-01-03 itself makes the late mean positive.
+        let mut late = vec![-0.001; 13];
+        late[0] = 0.05;
+        let runs = with_late(late);
+        assert_eq!(judged(&runs), ALL_HOLD);
+        assert!(report(&runs).unwrap().contains("in 13 weeks"));
+    }
+
+    #[test]
+    fn criterion_3_drops_the_year_with_the_largest_compounded_return() {
+        let r = runs(&[
+            ("2022-01-03", vec![-0.001; 13]),
+            ("2023-01-02", around(0.03, 0.001, 13)),
+        ]);
+        assert_eq!(judged(&r), only_fails(3));
+        // 2022 has the larger sum, 2023 the larger compounded return.
+        let r = runs(&[
+            ("2022-01-03", vec![0.5, -0.4]),
+            ("2023-01-02", vec![0.04, 0.04]),
+        ]);
+        let text = report(&r).unwrap();
+        assert!(text.contains("| +5.000 % without 2023 | yes |"), "{text}");
+    }
+
+    #[test]
+    fn criterion_4_needs_a_positive_mean_with_doubled_costs() {
+        let mut r = runs(&two_years(0.005));
+        for mean in [0.0, -0.001] {
+            r.doubled = outcome(&[("2022-01-03", vec![mean; 26])], &[]);
+            assert_eq!(judged(&r), only_fails(4));
+        }
+        // A week before the first position does not count.
+        r.doubled = outcome(
+            &[("2021-12-27", vec![-0.9]), ("2022-01-03", vec![0.001; 26])],
+            &[],
+        );
+        assert_eq!(judged(&r), ALL_HOLD);
+    }
+
+    #[test]
+    fn criterion_5_allows_a_drawdown_of_35_percent() {
+        let mut r = runs(&two_years(0.005));
+        r.base = outcome(&two_years(0.005), &[100.0, 65.0]);
+        assert_eq!(judged(&r), ALL_HOLD);
+        r.base = outcome(&two_years(0.005), &[100.0, 64.9]);
+        assert_eq!(judged(&r), only_fails(5));
+        // A mark before the first week does not count.
+        r.base = outcome(&two_years(0.005), &[100.0, 90.0]);
+        r.base
+            .marks
+            .insert(0, (date_ms("2021-12-31").unwrap(), 1000.0));
+        assert_eq!(judged(&r), ALL_HOLD);
+    }
+
+    #[test]
+    fn criterion_6_needs_a_sharpe_ratio_above_the_benchmark() {
+        let mut r = runs(&two_years(0.005));
+        // An equal ratio is not above.
+        r.benchmark = outcome(&two_years(0.005), &[]);
+        assert_eq!(judged(&r), only_fails(6));
+        r.benchmark = outcome(&[("2022-01-03", around(0.005, 0.001, 26))], &[]);
+        assert_eq!(judged(&r), only_fails(6));
+        // A week before the first position does not count.
+        r.benchmark = outcome(
+            &[
+                ("2021-12-27", vec![-0.9]),
+                ("2022-01-03", around(0.005, 0.001, 26)),
+            ],
+            &[],
+        );
+        assert_eq!(judged(&r), only_fails(6));
+    }
+
+    #[test]
+    fn the_evaluation_starts_with_the_first_position() {
+        let mut r = runs(&two_years(0.005));
+        r.base.weeks[0].n_long = 0;
+        r.base.weeks[5].n_long = 0;
+        let text = report(&r).unwrap();
+        assert!(
+            text.contains("Weeks of 2022-01-10 to 2023-03-27, 25 weeks."),
+            "{text}"
+        );
+        for week in &mut r.base.weeks {
+            week.n_long = 0;
+        }
+        assert!(report(&r).is_err());
+    }
+
+    #[test]
+    fn the_three_runs_differ_in_costs_and_signal_only() {
+        let first = 18_262; // 2020-01-01
+        let series = |name: &str, price: fn(i64) -> f64| Series {
+            symbol: name.into(),
+            bars: (0..170)
+                .map(|i| Bar {
+                    open_time: (first + i + 1) * DAY_MS - 900_000,
+                    open: price(i),
+                    close: price(i),
+                    volume: 1.0,
+                })
+                .collect(),
+            funding: Vec::new(),
+        };
+        let market = Market::new(
+            900_000,
+            vec![
+                series("DOWNUSDT", |i| 1000.0 - i as f64),
+                series("UPUSDT", |i| 100.0 + i as f64),
+            ],
+        );
+        let decisions: Vec<i64> = (150..160).map(|d| (first + d) * DAY_MS).collect();
+        let r = runs_of(&market, &[], &decisions, (first + 160) * DAY_MS);
+        let longs = |o: &Outcome| o.weeks.iter().map(|w| w.n_long).sum::<usize>();
+        let costs = |o: &Outcome| o.weeks.iter().map(|w| w.costs.abs()).sum::<f64>();
+        assert_eq!((longs(&r.base), longs(&r.doubled)), (10, 10));
+        assert_eq!(longs(&r.benchmark), 20);
+        assert!(costs(&r.base) > 0.0);
+        assert!((costs(&r.doubled) / costs(&r.base) - 2.0).abs() < 0.01);
+    }
 
     #[test]
     fn days_compound_into_calendar_weeks() -> Result<()> {
