@@ -385,6 +385,38 @@ pub fn parse_ws_agg_trade(text: &str) -> Result<AggTrade<'_>> {
     })
 }
 
+#[derive(Deserialize)]
+struct RestAggTrade {
+    a: i64,
+    p: Decimal,
+    q: Decimal,
+    f: i64,
+    l: i64,
+    #[serde(rename = "T")]
+    trade_ms: i64,
+    m: bool,
+}
+
+/// Parses a REST `aggTrades` response. REST has no event time, so the trade
+/// time takes its place.
+pub fn parse_agg_trades_rest<'a>(symbol: &'a str, body: &[u8]) -> Result<Vec<AggTrade<'a>>> {
+    let raw: Vec<RestAggTrade> = serde_json::from_slice(body).context("aggTrades: invalid JSON")?;
+    Ok(raw
+        .into_iter()
+        .map(|t| AggTrade {
+            symbol,
+            event_ms: t.trade_ms,
+            trade_ms: t.trade_ms,
+            agg_id: t.a,
+            price: t.p,
+            qty: t.q,
+            first_trade_id: t.f,
+            last_trade_id: t.l,
+            buyer_is_maker: t.m,
+        })
+        .collect())
+}
+
 /// Reply of the server to a SUBSCRIBE/UNSUBSCRIBE request, or `None` when
 /// the text is a data message.
 #[derive(Debug, Clone, PartialEq, Eq)]

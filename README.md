@@ -45,7 +45,7 @@ The code fixes the HIGH and MEDIUM findings of both reviews of 2026-12-07. Shado
 | Settled funding rates | REST `fundingRate` | `v2raw.funding_rates` |
 | Mark price, index price, funding estimate | REST `premiumIndex` | `v2raw.premium_index` |
 | Liquidations | WebSocket `!forceOrder@arr` | `v2raw.liquidations` |
-| Whale trades | WebSocket `aggTrade` above a threshold | `v2raw.whale_trades` |
+| Whale trades | WebSocket `aggTrade` above a threshold, REST `aggTrades` after a reconnect | `v2raw.whale_trades` |
 | Outages of the streams | own state | `v2raw.stream_gaps` |
 | State of the process | own counters | `v2raw.collector_heartbeat` |
 
@@ -103,6 +103,15 @@ The modules are in `kythera-collector/src/`:
 - After the stop signal the writer makes 2 attempts with a statement limit of 5 s. Then it counts the rows as lost and the exit code is 1.
 - Each write statement is an upsert or a `DO NOTHING`. A second attempt makes no duplicate row.
 - All times are UTC. Each time column has the type `timestamptz`.
+
+### Whale trades after a reconnect
+
+The `aggTrade` ids of a symbol have no jumps. Each trade connection remembers the newest id of each symbol.
+After a lost connection, it compares the first new trade of a symbol with that id.
+If ids are missing, the collector loads them through `GET /fapi/v1/aggTrades` and applies the same threshold.
+Each page costs the weight 20 and has the priority `Backfill`.
+A reload row has `event_time` equal to `trade_time`, because REST gives no event time.
+The heartbeat gives `whale_backfills` and `whale_backfill_failed`. The log gives the ids of each range that is not complete.
 
 ### Candles without gaps
 
@@ -288,7 +297,8 @@ It had 0 reconnects and ended with exit code 0. The Python collectors logged no 
 
 - **Liquidations are a sample.** Binance sends at most one event per symbol and second. The column `is_sampled` is always `true`. Sums from this table are too small.
 - **Open interest exists for 30 days only.** Binance keeps the history of `openInterestHist` for 30 days. A longer outage loses data permanently.
-- **Liquidations and whale trades have no reload.** Data from the time of an outage is not there. `stream_gaps` gives each outage with its start and end.
+- **Liquidations have no reload.** Data from the time of an outage is not there. `stream_gaps` gives each outage with its start and end.
+- **Whale trades have a reload only after a reconnect.** Trades from a process stop are not there. A symbol without a trade before the outage has no reload.
 - **The REST budget applies per IP address.** The collector reads the counter of Binance from each answer. When other programs use the budget, it loads candles more slowly.
 - **A permanent database error stops the collector.** The writer drops the rows of the rejected table and counts them in `rows_lost`. Then the process ends with exit code 1.
 - **HTTP 403 pauses all REST requests.** 403 means the firewall limit of Binance. The pause lasts 300 s, or `Retry-After` with 60 s at least.

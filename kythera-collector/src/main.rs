@@ -14,6 +14,7 @@ mod ratelimit;
 mod stats;
 #[cfg(test)]
 mod test_http;
+mod trades;
 mod universe;
 mod ws;
 
@@ -34,6 +35,7 @@ use crate::funding::FundingCollector;
 use crate::model::{GapRow, Interval, Row, now_ms};
 use crate::oi::OiCollector;
 use crate::stats::Stats;
+use crate::trades::{HOLE_QUEUE, TradeBackfill};
 use crate::universe::{Universe, UniverseTask};
 use crate::ws::{WsContext, WsManager};
 
@@ -331,6 +333,20 @@ async fn run(args: Args) -> Result<()> {
     } else {
         Vec::new()
     };
+    let (holes_tx, holes_rx) = mpsc::channel(HOLE_QUEUE);
+    if cfg.whales.enabled {
+        let backfill = TradeBackfill {
+            rest: rest.clone(),
+            rows: rows_tx.clone(),
+            whales: cfg.whales.clone(),
+            stats: stats.clone(),
+        };
+        let cancel = cancel.clone();
+        tasks.spawn(async move {
+            backfill.run(holes_rx, cancel).await;
+            "trade_backfill"
+        });
+    }
     {
         let manager = WsManager {
             ctx: Arc::new(WsContext {
@@ -340,6 +356,7 @@ async fn run(args: Args) -> Result<()> {
                 whales: cfg.whales.clone(),
                 heads: heads.clone(),
                 rows: rows_tx.clone(),
+                holes: holes_tx,
                 universe: universe_rx.clone(),
                 stats: stats.clone(),
             }),
@@ -572,6 +589,8 @@ async fn heartbeat(
             rows_premium = now.rows_premium - prev.rows_premium,
             rows_liq = now.rows_liquidations - prev.rows_liquidations,
             rows_whales = now.rows_whales - prev.rows_whales,
+            whale_backfills = now.whale_backfills,
+            whale_backfill_failed = now.whale_backfill_failed,
             candle_series_lagging = now.candle_keys_lagging,
             oi_symbols_lagging = now.oi_symbols_lagging,
             parse_errors = now.parse_errors,

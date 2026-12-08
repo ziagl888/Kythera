@@ -31,6 +31,9 @@ pub struct Stats {
     pub universe_size: AtomicU64,
     pub candle_keys_lagging: AtomicU64,
     pub oi_symbols_lagging: AtomicU64,
+    /// Missing trade ranges that the reload took, and those it did not finish.
+    pub whale_backfills: AtomicU64,
+    pub whale_backfill_failed: AtomicU64,
 }
 
 /// Point-in-time copy of the counters.
@@ -61,6 +64,8 @@ pub struct Snapshot {
     pub universe_size: u64,
     pub candle_keys_lagging: u64,
     pub oi_symbols_lagging: u64,
+    pub whale_backfills: u64,
+    pub whale_backfill_failed: u64,
 }
 
 pub fn add(counter: &AtomicU64, n: u64) {
@@ -108,6 +113,8 @@ impl Stats {
             universe_size: get(&self.universe_size),
             candle_keys_lagging: get(&self.candle_keys_lagging),
             oi_symbols_lagging: get(&self.oi_symbols_lagging),
+            whale_backfills: get(&self.whale_backfills),
+            whale_backfill_failed: get(&self.whale_backfill_failed),
         }
     }
 }
