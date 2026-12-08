@@ -3,6 +3,28 @@
 This branch builds Kythera new in Rust. It holds no Python code. The old system stays on the branch `main`.
 The first module is the data collector.
 
+## History and backtest
+
+| Crate | Job |
+|---|---|
+| `kythera-history` | Mirrors the public archive `data.binance.vision`: 15m candles, 1h candles, funding rates, delisted symbols included. It checks each file against its SHA-256 checksum. |
+| `kythera-backtest` | `Strategy` interface and portfolio simulation. A strategy sees closed candles only. Orders fill at a later open. Fees, slippage, funding and delisting are included. |
+
+Download and gap report (estimate: 3 GB from 2020):
+
+```text
+cargo run --release -p kythera-history -- sync   --root <data directory>
+cargo run --release -p kythera-history -- report --root <data directory>
+```
+
+A sync of all symbols also writes `<data directory>/excluded_symbols.txt`: the USDT symbols of contract type `TRADIFI_PERPETUAL` from the public `exchangeInfo` (no API key).
+The file keeps the symbols that it held before, because delisted symbols leave `exchangeInfo`.
+If this step fails, the sync writes no completeness marker (`sync_complete.txt`, content `N symbols from YYYY-MM`).
+The end of the loaded data is not a delisting: the simulation keeps such a position at its last close and closes it with normal costs.
+
+The simulation does not model order book depth, minimum order sizes, margin calls or exchange outages.
+Research code uses `f64`. The slippage values are a setting of each strategy test, not a measurement.
+
 ## Collector
 
 The collector reads market data of the Binance USDT-M futures. It writes the data to PostgreSQL or TimescaleDB.
