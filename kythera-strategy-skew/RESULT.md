@@ -14,6 +14,13 @@ All numbers are SIMULATION. The fee and slippage values in them are estimates.
 - The short leg loses in the bull phases. The worst week is -37 %.
 - 2020 to mid 2022 has few symbols: about 12 positions per leg on the average of all weeks.
 
+## Known limits
+
+- Delisting exits: the slippage uses the quote volume of the 7 days before the last candle. `PREREGISTRATION.md` says 7 days before the decision.
+- The end of the loaded data is no longer a delisting. This rule came after the evaluation run and is not in the pre-registration.
+  By the code it cannot apply in the evaluation run: the data goes to 2025-07-02, the last exit is on 2025-06-30.
+- The difference between the rebuild and the study (+2.91 % against +2.50 %, see below) is not explained.
+
 ## Control on seen data
 
 The method of the old study on 51 weeks from 2025-07-21 gives +2.91 % net per week (study: +2.50 %).

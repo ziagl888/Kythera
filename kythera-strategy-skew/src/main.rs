@@ -405,7 +405,343 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::Write as _;
+
     use super::*;
+
+    /// 52 weeks in each year from 2020 to 2025. `net(year index, week)`.
+    fn six_years(net: impl Fn(usize, usize) -> f64) -> Vec<(i64, f64)> {
+        (0..6)
+            .flat_map(|y| {
+                let from = date_ms(&format!("{}-01-01", 2020 + y)).unwrap();
+                let weeks = mondays(from, from + 52 * WEEK_MS);
+                weeks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t, net(y, i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn good(_: usize, i: usize) -> f64 {
+        if i.is_multiple_of(2) { 0.02 } else { 0.01 }
+    }
+
+    fn week(decision_time: i64, net: f64) -> Week {
+        Week {
+            decision_time,
+            net,
+            n_long: 1,
+            n_short: 1,
+            ..Week::default()
+        }
+    }
+
+    fn outcome(rows: &[(i64, f64)]) -> Outcome {
+        Outcome {
+            weeks: rows.iter().map(|&(t, n)| week(t, n)).collect(),
+            marks: rows.iter().map(|&(t, _)| (t, 100.0)).collect(),
+            final_equity: 10_000.0,
+            skipped_targets: 0,
+        }
+    }
+
+    /// Consecutive weeks from the first Monday of 2021.
+    fn short(nets: &[f64]) -> Outcome {
+        let t0 = date_ms("2021-01-04").unwrap();
+        let rows: Vec<(i64, f64)> = nets
+            .iter()
+            .zip(0..)
+            .map(|(&n, i)| (t0 + i * WEEK_MS, n))
+            .collect();
+        outcome(&rows)
+    }
+
+    /// The `Holds` column of the six criteria.
+    fn holds(text: &str) -> Vec<bool> {
+        (1..=6)
+            .map(|n| {
+                let row = text
+                    .lines()
+                    .find(|l| l.starts_with(&format!("| {n} ")))
+                    .unwrap();
+                assert!(row.ends_with("| yes |") || row.ends_with("| NO |"), "{row}");
+                row.ends_with("| yes |")
+            })
+            .collect()
+    }
+
+    fn criterion(base: &Outcome, doubled: &Outcome, n: usize) -> bool {
+        holds(&report(base, doubled).unwrap())[n - 1]
+    }
+
+    /// Exactly the criterion `failing` is NO, and the verdict follows.
+    fn check_verdict(base: &Outcome, doubled: &Outcome, failing: Option<usize>) -> String {
+        let text = report(base, doubled).unwrap();
+        let expected: Vec<bool> = (1..=6).map(|n| Some(n) != failing).collect();
+        assert_eq!(holds(&text), expected, "{text}");
+        let verdict = if failing.is_none() { "PASS" } else { "FAIL" };
+        assert!(
+            text.contains(&format!("Verdict by the six points: {verdict}\n")),
+            "{text}"
+        );
+        text
+    }
+
+    #[test]
+    fn all_six_points_give_pass_and_each_single_one_gives_fail() {
+        let base = outcome(&six_years(good));
+        let text = check_verdict(&base, &base, None);
+        assert!(text.contains("| 6 at least 4 positive years | 6 of 6 | yes |"));
+        assert!(text.contains("2020-01-06 to 2025-12-29, 312 weeks."));
+
+        // 1: a positive mean with a large spread, t below 2.
+        let noisy = outcome(&six_years(
+            |_, i| if i.is_multiple_of(2) { 0.105 } else { -0.095 },
+        ));
+        check_verdict(&noisy, &base, Some(1));
+
+        // 2: the first half loses, the whole period does not.
+        let late = outcome(&six_years(|y, i| match y {
+            0 => -0.02,
+            1 | 2 => 0.005,
+            _ => good(y, i) + 0.01,
+        }));
+        check_verdict(&late, &base, Some(2));
+
+        // 3: only five weeks earn anything.
+        let spikes = outcome(&six_years(|y, i| if i == 0 && y < 5 { 0.1 } else { 0.0 }));
+        check_verdict(&spikes, &base, Some(3));
+
+        // 4: the run with doubled costs loses.
+        let costly = outcome(&six_years(|_, _| -0.001));
+        check_verdict(&base, &costly, Some(4));
+
+        // 5: the equity halves.
+        let mut fallen = base.clone();
+        fallen.marks.push((fallen.marks[311].0 + 1, 50.0));
+        check_verdict(&fallen, &base, Some(5));
+
+        // 6: three years earn, three years end flat.
+        let three = outcome(&six_years(|y, i| if y % 2 == 1 { good(y, i) } else { 0.0 }));
+        let text = check_verdict(&three, &base, Some(6));
+        assert!(text.contains("| 3 of 6 | NO |"));
+    }
+
+    #[test]
+    fn the_t_limit_is_2_and_included() {
+        // Mean and standard deviation are both 1/16, so t is exactly 2.
+        let at = short(&[0.031_25, 0.031_25, 0.031_25, 0.156_25]);
+        assert!(criterion(&at, &at, 1));
+        let low = 0.031_25 - 0.000_976_562_5;
+        let below = short(&[low, low, low, 0.156_25]);
+        assert!(!criterion(&below, &below, 1));
+    }
+
+    #[test]
+    fn each_half_must_be_above_zero() {
+        for nets in [[0.0, 0.0, 0.01, 0.01], [0.01, 0.01, 0.0, 0.0]] {
+            let o = short(&nets);
+            assert!(!criterion(&o, &o, 2), "{nets:?}");
+        }
+        // An odd count gives the middle week to the second half.
+        let odd = short(&[0.01, 0.01, -0.01, 0.0, 0.0]);
+        let text = report(&odd, &odd).unwrap();
+        assert!(
+            text.contains("| 2 both halves > 0 | +1.000 % / -0.333 % | NO |"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn exactly_the_five_best_weeks_are_removed() {
+        let flat = short(&[0.5, 0.5, 0.5, 0.5, 0.5, 0.25, -0.25]);
+        assert!(!criterion(&flat, &flat, 3));
+        let above = short(&[0.5, 0.5, 0.5, 0.5, 0.5, 0.25, -0.125]);
+        assert!(criterion(&above, &above, 3));
+    }
+
+    #[test]
+    fn doubled_costs_and_drawdown_limits() {
+        let base = short(&[0.01, 0.02]);
+        assert!(!criterion(&base, &short(&[0.01, -0.01]), 4));
+        assert!(criterion(&base, &short(&[0.01, -0.009]), 4));
+
+        let first = base.weeks[0].decision_time;
+        let mut o = base.clone();
+        // A mark before the first position does not count.
+        o.marks = vec![(first - 1, 1_000.0), (first, 100.0), (first + 1, 65.0)];
+        assert!(criterion(&o, &o, 5));
+        o.marks.push((first + 2, 64.9));
+        assert!(!criterion(&o, &o, 5));
+    }
+
+    #[test]
+    fn a_good_year_is_a_positive_compounded_year() {
+        // 2022 has a positive mean, but it compounds to a loss.
+        let rows = |fourth: [f64; 2]| {
+            let mut rows = Vec::new();
+            for (year, nets) in [
+                (2020, [0.01, 0.01]),
+                (2021, [0.01, 0.01]),
+                (2022, [0.5, -0.4]),
+                (2023, [0.01, 0.01]),
+                (2024, fourth),
+            ] {
+                let t = date_ms(&format!("{year}-06-01")).unwrap();
+                rows.push((t, nets[0]));
+                rows.push((t + WEEK_MS, nets[1]));
+            }
+            outcome(&rows)
+        };
+        let four = rows([0.01, 0.01]);
+        assert!(criterion(&four, &four, 6));
+        let three = rows([0.0, 0.0]);
+        assert!(!criterion(&three, &three, 6));
+    }
+
+    #[test]
+    fn weeks_before_the_first_position_do_not_count() {
+        let mut o = short(&[-0.9, -0.9, 0.01, 0.0, 0.02]);
+        for i in [0, 1, 3] {
+            o.weeks[i].n_long = 0;
+            o.weeks[i].n_short = 0;
+        }
+        // A later week without a position stays in the sample.
+        let nets: Vec<f64> = active(&o).iter().map(|w| w.net).collect();
+        assert_eq!(nets, [0.01, 0.0, 0.02]);
+        // Both the base and the doubled run are cut this way.
+        let text = report(&o, &o).unwrap();
+        assert!(
+            text.contains("2021-01-18 to 2021-02-01, 3 weeks."),
+            "{text}"
+        );
+        assert!(
+            text.contains("| 4 doubled costs > 0 | +1.000 % | yes |"),
+            "{text}"
+        );
+
+        o.weeks.truncate(2);
+        assert!(active(&o).is_empty());
+        assert!(report(&o, &o).is_err());
+    }
+
+    #[test]
+    fn bull_and_bear_rows_follow_the_fixed_dates() {
+        let at = |dates: &[&str]| {
+            let rows: Vec<(i64, f64)> = dates.iter().map(|d| (date_ms(d).unwrap(), 0.01)).collect();
+            let o = outcome(&rows);
+            report(&o, &o).unwrap()
+        };
+        let text = at(&[
+            "2020-03-09",
+            "2020-03-16",
+            "2021-11-01",
+            "2021-11-08",
+            "2022-11-14",
+            "2022-11-21",
+            "2023-01-02",
+        ]);
+        assert!(text.contains("| bull phases | 4 |"), "{text}");
+        assert!(text.contains("| bear phases | 3 |"), "{text}");
+        assert!(!at(&["2025-07-07"]).contains("bull phases"));
+    }
+
+    /// Synthetic data root: 31 symbols with 15-minute candles. Symbol `i`
+    /// jumps more upwards the larger `i` is. One symbol is on the exclusion
+    /// list.
+    fn write_root(root: &Path) {
+        const BAR: i64 = 900_000;
+        let start = date_ms("2021-02-21").unwrap();
+        let end = date_ms("2021-03-26").unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join(EXCLUDED_SYMBOLS), "S30USDT\n").unwrap();
+        for i in 0..31 {
+            let mut price = 100.0;
+            let mut csv = String::new();
+            for t in 0..(end - start) / BAR {
+                let jump = if t % 97 == 0 {
+                    f64::from(i - 15) / 500.0
+                } else {
+                    0.0
+                };
+                let noise = if t % 2 == 0 { 0.001 } else { -0.001 };
+                price *= 1.0 + noise + jump;
+                let time = start + t * BAR;
+                writeln!(csv, "{time},{price},0,0,{price},{}", 100 + i).unwrap();
+            }
+            let dir = Dataset::Klines15m
+                .local_dir(root)
+                .join(format!("S{i:02}USDT"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = std::fs::File::create(dir.join("a.zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("a.csv", options).unwrap();
+            zip.write_all(csv.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+    }
+
+    /// Cell `column` of the table row `label`, in percent.
+    fn cell(text: &str, label: &str, column: usize) -> f64 {
+        let row = text
+            .lines()
+            .find(|l| l.starts_with(&format!("| {label} |")))
+            .unwrap();
+        let cell = row.split('|').nth(column + 1).unwrap();
+        cell.trim().trim_end_matches(" %").parse().unwrap()
+    }
+
+    #[test]
+    fn simulate_runs_the_rules_on_an_archive_with_both_cost_levels() {
+        let root =
+            std::env::temp_dir().join(format!("kythera-skew-test-{}-sim", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_root(&root);
+        let data_from = date_ms("2021-02-21").unwrap();
+        let from = date_ms("2021-03-01").unwrap();
+        // Four Mondays: three decisions, the last one is the exit.
+        let to = date_ms("2021-03-23").unwrap();
+        let result = simulate(&root, data_from, from, to);
+        let too_short = simulate(&root, data_from, from, from);
+        std::fs::remove_dir_all(&root).unwrap();
+        let (text, csv) = result.unwrap();
+        assert!(too_short.is_err());
+
+        let rows: Vec<Vec<&str>> = csv
+            .lines()
+            .skip(1)
+            .map(|l| l.split(',').collect())
+            .collect();
+        let dates: Vec<&str> = rows.iter().map(|r| r[0]).collect();
+        assert_eq!(dates, ["2021-03-01", "2021-03-08", "2021-03-15"]);
+        // 30 eligible symbols, 20 liquid ones, two per decile. With the
+        // excluded symbol the long leg would hold three.
+        assert!(rows.iter().all(|r| (r[7], r[8]) == ("2", "2")), "{csv}");
+
+        assert!(
+            text.contains("2021-03-01 to 2021-03-15, 3 weeks."),
+            "{text}"
+        );
+        assert!(text.contains("Delisting exits: 0;"), "{text}");
+        assert!(text.contains("targets without a price: 0"), "{text}");
+        // The report is built from the base run, with doubled costs beside it.
+        let mean: f64 = rows
+            .iter()
+            .map(|r| r[1].parse::<f64>().unwrap())
+            .sum::<f64>()
+            / 3.0;
+        assert!((cell(&text, "all", 2) - mean * 100.0).abs() < 0.001);
+        let ratio = cell(&text, "doubled costs", 10) / cell(&text, "all", 10);
+        assert!((1.9..2.1).contains(&ratio), "{ratio}\n{text}");
+        assert_eq!(holds(&text).len(), 6);
+        assert!(text.contains("Verdict by the six points: FAIL"), "{text}");
+    }
 
     #[test]
     fn the_evaluation_needs_a_sync_from_2020_01() {

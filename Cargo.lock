@@ -783,6 +783,7 @@ dependencies = [
  "anyhow",
  "kythera-backtest",
  "kythera-history",
+ "zip",
 ]
 
 [[package]]
