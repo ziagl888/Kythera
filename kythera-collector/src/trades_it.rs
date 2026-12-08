@@ -112,6 +112,9 @@ async fn reload_pages_and_filters() {
     let cancel = CancellationToken::new();
     let error = task.load(&hole(11, 14), &cancel).await.expect_err("no 14");
     assert_eq!(server.hits(), 2);
+    let heads = server.heads();
+    assert!(heads[0].contains("fromId=11"), "{}", heads[0]);
+    assert!(heads[1].contains("fromId=14"), "{}", heads[1]);
     assert!(error.to_string().contains("no trade 14"), "{error:#}");
     let ids: Vec<i64> = drain(&mut rows).iter().map(|w| w.agg_id).collect();
     assert_eq!(ids, vec![11, 13]);

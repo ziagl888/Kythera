@@ -393,3 +393,47 @@ async fn the_trades_of_an_outage_are_requested() {
     assert_eq!(hole, expected);
     stop(&h.cancel, h.task).await;
 }
+
+/// Oracle: spec-anchored — SPEC T-183 AK1: a trade that a full queue drops is
+/// not handled, so the reload range must still hold its id (5 933 016).
+#[tokio::test]
+async fn a_dropped_trade_stays_inside_the_reload_range() {
+    let (rows_tx, mut rows) = mpsc::channel(1);
+    let (holes_tx, mut holes) = mpsc::channel(1);
+    let (_universe_tx, universe) = watch::channel(Arc::new(Universe::default()));
+    let ctx = WsContext {
+        cfg: WsCfg {
+            queue_send_timeout_ms: 50,
+            ..WsCfg::default()
+        },
+        ws_url: String::new(),
+        liq_idle_timeout_secs: 100,
+        whales: WhaleCfg {
+            enabled: true,
+            default_threshold_usdt: Decimal::ONE,
+            thresholds: BTreeMap::new(),
+        },
+        heads: Arc::new(Mutex::new(HeadTracker::default())),
+        rows: rows_tx,
+        holes: holes_tx,
+        universe,
+        stats: Arc::new(Stats::default()),
+    };
+    let mut trades = TradeCursor::default();
+    let trade = |id: &str| AGG_TRADE.trim().replace("5933014", id);
+    let first = ctx
+        .handle(StreamKind::AggTrade, &trade("5933014"), &mut trades)
+        .await;
+    assert_eq!(first, Handled::Done);
+    // The queue still holds the first row.
+    let dropped = ctx
+        .handle(StreamKind::AggTrade, &trade("5933016"), &mut trades)
+        .await;
+    assert_eq!(dropped, Handled::QueueFull);
+    trades.mark_lost();
+    next_row(&mut rows).await;
+    ctx.handle(StreamKind::AggTrade, &trade("5933018"), &mut trades)
+        .await;
+    let hole = holes.try_recv().expect("a range");
+    assert_eq!((hole.first_id, hole.last_id), (5_933_015, 5_933_017));
+}

@@ -137,6 +137,8 @@ impl TradeBackfill {
                 }
             }
         }
+        // A send after this fails, so the connection counts and logs it.
+        holes.close();
         while let Ok(hole) = holes.try_recv() {
             stats::add(&self.stats.whale_backfill_failed, 1);
             log_not_loaded(&hole, "collector stopped");
