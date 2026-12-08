@@ -54,3 +54,5 @@ It asked for the exact penalty term and for a stop on a failed fit. The author a
 - The test used one model type and three leverage inputs with one window each.
 - Liquidations and whale trades are not in it. Their history is too short.
 - No bull market of the size of 2021 is in the data.
+- The report also gives the share of right direction forecasts. `PREREGISTRATION_STATE.md` does not list it.
+  It has no part in a criterion.

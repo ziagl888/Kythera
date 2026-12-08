@@ -164,6 +164,12 @@ fn build(root: &Path) -> Result<Vec<Day>> {
     let count = usize::try_from((end - start) / DAY_MS)? + 1;
     let bounds: Vec<i64> = (0..count).map(|d| start + d as i64 * DAY_MS).collect();
     let loaded = load(root, &universe, &bounds)?;
+    Ok(assemble(&universe, &loaded, &bounds))
+}
+
+/// The market levels, inputs and targets. `loaded` ascends by symbol.
+fn assemble(universe: &Universe, loaded: &[(String, Member)], bounds: &[i64]) -> Vec<Day> {
+    let count = bounds.len();
     let members_at = |time: i64| -> Vec<&Member> {
         universe.month_of(time).map_or_else(Vec::new, |m| {
             universe.members[m]
@@ -178,7 +184,7 @@ fn build(root: &Path) -> Result<Vec<Day>> {
         let next = level[i] * (1.0 + market_return(&members_at(bounds[i]), i));
         level.push(next);
     }
-    Ok((0..count)
+    (0..count)
         .map(|i| {
             let members = members_at(bounds[i]);
             let of = |pick: fn(&Member) -> &Vec<f64>| {
@@ -197,7 +203,7 @@ fn build(root: &Path) -> Result<Vec<Day>> {
                 targets: targets(&level, i),
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Solves `a x = b` by Gaussian elimination with row exchange.
@@ -431,6 +437,30 @@ fn thirds(forecasts: &[Forecast], k: usize, target: usize) -> [f64; 3] {
     })
 }
 
+/// Whether each of the four points holds, and the result. Only the warning
+/// gives its number of separate falls.
+fn decide(
+    [constant, price, full]: [f64; 3],
+    better: usize,
+    p: f64,
+    falls: Option<usize>,
+) -> ([bool; 4], &'static str) {
+    let holds = [
+        full < price,
+        full < constant,
+        better >= MIN_QUARTERS,
+        p < LEVEL,
+    ];
+    let result = if falls.is_some_and(|n| n < MIN_FALLS) {
+        "not decidable"
+    } else if holds.iter().all(|h| *h) {
+        "PASSED"
+    } else {
+        "failed"
+    };
+    (holds, result)
+}
+
 fn judge(text: &mut String, forecasts: &[Forecast], target: usize) -> Result<()> {
     let n = forecasts.len() as f64;
     let mean = |model: usize| {
@@ -479,40 +509,32 @@ fn judge(text: &mut String, forecasts: &[Forecast], target: usize) -> Result<()>
         .filter(|f| f.targets[0])
         .map(|f| f.time)
         .collect();
+    let (holds, result) = decide(
+        [constant, price, full],
+        better,
+        p,
+        (target == 0).then(|| falls(&events)),
+    );
     let points = [
         (
             "Full below Price (log loss)",
-            full < price,
             format!("{full:.4} / {price:.4}"),
         ),
-        (
-            "Full below Constant",
-            full < constant,
-            format!("{full:.4} / {constant:.4}"),
-        ),
+        ("Full below Constant", format!("{full:.4} / {constant:.4}")),
         (
             "Better in at least 10 quarters",
-            better >= MIN_QUARTERS,
             format!("{better}/{quarters}"),
         ),
-        ("Bootstrap below 0.025", p < LEVEL, format!("{p:.4}")),
+        ("Bootstrap below 0.025", format!("{p:.4}")),
     ];
     text.push_str("\n| Criterion | Value | Holds |\n|---|--:|---|\n");
-    for (name, holds, value) in &points {
+    for ((name, value), holds) in points.iter().zip(holds) {
         writeln!(
             text,
             "| {name} | {value} | {} |",
-            if *holds { "yes" } else { "NO" }
+            if holds { "yes" } else { "NO" }
         )?;
     }
-    let passed = points.iter().all(|p| p.1);
-    let result = if target == 0 && falls(&events) < MIN_FALLS {
-        "not decidable"
-    } else if passed {
-        "PASSED"
-    } else {
-        "failed"
-    };
     writeln!(text, "\nResult: {result}")?;
     writeln!(
         text,
@@ -562,8 +584,12 @@ fn judge(text: &mut String, forecasts: &[Forecast], target: usize) -> Result<()>
 }
 
 pub fn report(root: &Path) -> Result<String> {
-    let days = build(root)?;
-    let forecasts = walk(&days)?;
+    report_of(&build(root)?)
+}
+
+/// The walk over all quarters and the judgement of both targets.
+fn report_of(days: &[Day]) -> Result<String> {
+    let forecasts = walk(days)?;
     let mut text = String::from("# Market situation from leverage data (SIMULATION)\n\n");
     writeln!(
         text,
@@ -666,6 +692,290 @@ mod tests {
         assert!(weights[1] > 1.0, "{weights:?}");
         assert!(probability(&weights, &[2.0]) > 0.9);
         assert!(probability(&weights, &[-2.0]) < 0.1);
+    }
+
+    fn member(close: Vec<f64>, leverage: f64) -> Member {
+        let n = close.len();
+        Member {
+            close,
+            funding: vec![leverage; n],
+            interest: vec![leverage + 1.0; n],
+            ratio: vec![leverage + 2.0; n],
+        }
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn the_market_return_is_the_mean_of_the_members_with_a_price() {
+        let up = member(vec![100.0, 130.0], 0.0);
+        let down = member(vec![100.0, 90.0], 0.0);
+        let still = member(vec![100.0, 100.0], 0.0);
+        let new = member(vec![f64::NAN, 50.0], 0.0);
+        let all = [&up, &down, &still, &new];
+        assert!(near(market_return(&all, 0), 0.2 / 3.0));
+        assert!(near(market_return(&[&new], 0), 0.0));
+        assert!(near(market_return(&[], 0), 0.0));
+    }
+
+    #[test]
+    fn a_bar_that_opens_at_the_decision_time_is_not_used() {
+        let bar = |open_time: i64, close: f64| Bar {
+            open_time,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1.0,
+        };
+        let bars = [bar(0, 1.0), bar(DAY_MS, 2.0)];
+        assert!(near(close_at(&bars, DAY_MS), 1.0));
+        assert!(close_at(&bars, 0).is_nan());
+    }
+
+    #[test]
+    fn the_members_of_a_month_make_the_market_and_the_medians() {
+        const SWITCH: usize = 40;
+        let bounds: Vec<i64> = (0..70).map(|d| d * DAY_MS).collect();
+        // `A` members rise by 1 % a day, `B` members fall by 1 %.
+        let mut loaded = Vec::new();
+        for (prefix, step, base) in [("A", 1.01f64, 0.0), ("B", 0.99, 100.0)] {
+            for k in 0..16 {
+                let close = (0..70).map(|i| step.powi(i)).collect();
+                loaded.push((
+                    format!("{prefix}{k:02}"),
+                    member(close, base + f64::from(k)),
+                ));
+            }
+        }
+        // One missing value leaves 15 members. Two leave 14, one too few.
+        loaded[0].1.ratio[35] = f64::NAN;
+        loaded[0].1.ratio[36] = f64::NAN;
+        loaded[1].1.ratio[36] = f64::NAN;
+        let names = |from: usize| {
+            loaded[from..from + 16]
+                .iter()
+                .map(|x| x.0.clone())
+                .collect()
+        };
+        let universe = Universe {
+            months: vec![0, bounds[SWITCH]],
+            members: vec![names(0), names(16)],
+        };
+        let days = assemble(&universe, &loaded, &bounds);
+        assert_eq!(days.len(), 70);
+        assert!(days[29].inputs.is_none());
+        assert!(days[35].inputs.is_some());
+        assert!(days[36].inputs.is_none());
+
+        let [v7, _, r7, r30, f, o, l] = days[SWITCH].inputs.unwrap();
+        assert!(near(v7, 0.0));
+        assert!(near(r7, 1.01f64.powi(7) - 1.0));
+        assert!(near(r30, 1.01f64.powi(30) - 1.0));
+        // The medians come from the members of the new month.
+        assert!(near(f, 107.5) && near(o, 108.5) && near(l, 109.5));
+        let before = days[SWITCH - 1].inputs.unwrap();
+        assert!(near(before[4], 7.5));
+        // The returns after the switch come from the new members.
+        let after = days[SWITCH + 4].inputs.unwrap();
+        assert!(near(after[2], 1.01f64.powi(3) * 0.99f64.powi(4) - 1.0));
+
+        assert_eq!(days[SWITCH - 7].targets, Some([false, true]));
+        assert_eq!(days[SWITCH].targets, Some([false, false]));
+        assert!(days[62].targets.is_some());
+        assert!(days[63].targets.is_none());
+    }
+
+    /// A fixed mix of bits for synthetic days.
+    fn coin(i: usize, salt: u64) -> bool {
+        let mut z = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (z ^ (z >> 31)) & 1 == 1
+    }
+
+    /// Days of the real period. The warning follows the leverage input `F`,
+    /// the direction follows the price input `V7`.
+    fn synthetic() -> Vec<Day> {
+        let start = date_ms(PRICE_START).unwrap();
+        let end = date_ms(END).unwrap();
+        let sign = |x: bool| if x { 1.0 } else { -1.0 };
+        (0..=usize::try_from((end - start) / DAY_MS).unwrap())
+            .map(|i| {
+                let (warning, direction) = (coin(i, 1), coin(i, 2));
+                let mut inputs = [0.0; INPUTS];
+                inputs[0] = sign(direction);
+                inputs[4] = sign(warning);
+                Day {
+                    time: start + i as i64 * DAY_MS,
+                    inputs: Some(inputs),
+                    targets: Some([warning, direction]),
+                }
+            })
+            .collect()
+    }
+
+    fn index(days: &[Day], date: &str) -> usize {
+        let time = date_ms(date).unwrap();
+        days.iter().position(|d| d.time == time).unwrap()
+    }
+
+    #[test]
+    fn the_walk_fits_each_quarter_on_earlier_days_only() {
+        let mut days = synthetic();
+        let gap = index(&days, "2023-02-01");
+        days[gap].inputs = None;
+        let forecasts = walk(&days).unwrap();
+        // 2023-01-01 to 2026-11-23 are 1423 days, less the gap.
+        assert_eq!(forecasts.len(), 1422);
+        assert_eq!(forecasts[0].time, date_ms(TEST_START).unwrap());
+        assert_eq!(forecasts[1421].time, date_ms(TEST_LAST).unwrap());
+        assert_eq!(forecasts[1421].quarter, 15);
+        let of = |date: &str| {
+            let time = date_ms(date).unwrap();
+            forecasts.iter().find(|f| f.time == time).unwrap()
+        };
+        assert_eq!(of("2023-03-31").quarter, 0);
+        assert_eq!(of("2023-04-01").quarter, 1);
+
+        // Constant: the share of value 1 from 2022 on, up to 7 days before.
+        for (date, last) in [("2023-01-01", "2022-12-25"), ("2023-04-01", "2023-03-25")] {
+            let past = &days[index(&days, TRAIN_START)..=index(&days, last)];
+            let past: Vec<&Day> = past.iter().filter(|d| d.inputs.is_some()).collect();
+            for target in 0..2 {
+                let ones = past.iter().filter(|d| d.targets.unwrap()[target]).count();
+                let share = ones as f64 / past.len() as f64;
+                assert!(near(of(date).p[target][0], share), "{date}");
+            }
+        }
+
+        for f in &forecasts {
+            let sure = |p: f64, value: bool| if value { p > 0.9 } else { p < 0.1 };
+            // Only the full model sees `F`. Both models see `V7`.
+            assert!(sure(f.p[0][2], f.targets[0]));
+            assert!((0.3..0.7).contains(&f.p[0][1]));
+            assert!(sure(f.p[1][1], f.targets[1]));
+            assert!(sure(f.p[1][2], f.targets[1]));
+        }
+
+        // Later days change nothing in the first quarter.
+        let mut changed = synthetic();
+        changed[gap].inputs = None;
+        for day in &mut changed[index(&days, "2022-12-26")..] {
+            day.targets = day.targets.map(|[a, b]| [!a, !b]);
+        }
+        let other = walk(&changed).unwrap();
+        for (a, b) in forecasts.iter().zip(&other).filter(|(a, _)| a.quarter == 0) {
+            assert_eq!(a.p, b.p);
+        }
+    }
+
+    #[test]
+    fn the_report_judges_both_targets_from_the_walk() {
+        let text = report_of(&synthetic()).unwrap();
+        assert!(text.contains(": 1423 used."), "{text}");
+        let (warning, direction) = text.split_once("## Direction").unwrap();
+        // The warning follows leverage: all points hold.
+        assert!(warning.contains("| 16/16 | yes |"), "{text}");
+        assert!(warning.contains("Result: PASSED"), "{text}");
+        // The direction follows the price: leverage adds almost nothing.
+        assert!(direction.contains("Result: "), "{text}");
+        assert!(direction.contains("Right side: "), "{text}");
+    }
+
+    #[test]
+    fn each_point_has_its_limit() {
+        let all = ([true; 4], "PASSED");
+        let good = [0.7, 0.6, 0.5];
+        assert_eq!(decide(good, 10, 0.0249, None), all);
+        assert_eq!(decide(good, 10, 0.0249, Some(5)), all);
+        let failed = |point: usize| {
+            let mut holds = [true; 4];
+            holds[point] = false;
+            (holds, "failed")
+        };
+        assert_eq!(decide([0.7, 0.5, 0.5], 10, 0.0249, None), failed(0));
+        assert_eq!(decide([0.5, 0.6, 0.5], 10, 0.0249, None), failed(1));
+        assert_eq!(decide(good, 9, 0.0249, None), failed(2));
+        assert_eq!(decide(good, 10, 0.025, None), failed(3));
+        assert_eq!(
+            decide(good, 10, 0.0249, Some(4)),
+            ([true; 4], "not decidable")
+        );
+        assert_eq!(decide(good, 9, 0.0249, Some(4)).1, "not decidable");
+    }
+
+    /// Sixteen quarters of three days. `p` gives, for a quarter, how sure the
+    /// constant, price and full forecast are of the true value.
+    fn forecasts(falls: usize, p: impl Fn(usize) -> [f64; 3]) -> Vec<Forecast> {
+        (0..48)
+            .map(|i| {
+                let quarter = i / 3;
+                // Value 1 on the first day of the first `falls` quarters.
+                let value = i % 3 == 0 && quarter < falls;
+                let of = p(quarter).map(|x| if value { x } else { 1.0 - x });
+                Forecast {
+                    time: (quarter * 90 + i % 3) as i64 * DAY_MS,
+                    quarter,
+                    inputs: [i as f64; INPUTS],
+                    targets: [value; 2],
+                    p: [of; 2],
+                }
+            })
+            .collect()
+    }
+
+    fn judged(forecasts: &[Forecast], target: usize) -> String {
+        let mut text = String::new();
+        judge(&mut text, forecasts, target).unwrap();
+        text
+    }
+
+    #[test]
+    fn the_judgement_uses_the_right_forecasts() {
+        let loss = |p: f64| format!("{:.4}", -p.ln());
+        let text = judged(&forecasts(5, |_| [0.5, 0.6, 0.9]), 0);
+        let row = format!(
+            "| Full below Price (log loss) | {} / {} | yes |",
+            loss(0.9),
+            loss(0.6)
+        );
+        assert!(text.contains(&row), "{text}");
+        let row = format!(
+            "| Full below Constant | {} / {} | yes |",
+            loss(0.9),
+            loss(0.5)
+        );
+        assert!(text.contains(&row), "{text}");
+        assert!(text.contains("| 16/16 | yes |"), "{text}");
+        assert!(text.contains("| 0.0000 | yes |"), "{text}");
+        assert!(text.contains("Result: PASSED"), "{text}");
+        assert!(text.contains("(5 separate falls)"), "{text}");
+
+        let worse = judged(&forecasts(5, |_| [0.5, 0.9, 0.6]), 1);
+        assert!(worse.contains("| 0/16 | NO |"), "{worse}");
+        assert!(worse.contains("| 1.0000 | NO |"), "{worse}");
+        assert!(worse.contains("Result: failed"), "{worse}");
+    }
+
+    #[test]
+    fn quarters_count_if_full_beats_price_in_them() {
+        let mixed = |n: usize| {
+            judged(
+                &forecasts(5, |q| [0.5, 0.6, if q < n { 0.9 } else { 0.59 }]),
+                0,
+            )
+        };
+        assert!(mixed(10).contains("| 10/16 | yes |"));
+        assert!(mixed(9).contains("| 9/16 | NO |"));
+    }
+
+    #[test]
+    fn too_few_falls_stop_only_the_warning() {
+        let few = forecasts(4, |_| [0.5, 0.6, 0.9]);
+        assert!(judged(&few, 0).contains("Result: not decidable"));
+        assert!(judged(&few, 1).contains("Result: PASSED"));
     }
 
     #[test]
