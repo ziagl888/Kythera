@@ -14,3 +14,6 @@ workspace = true
 anyhow = "1"
 kythera-backtest = { path = "../kythera-backtest", version = "0.1.0" }
 kythera-history = { path = "../kythera-history", version = "0.1.0" }
+
+[dev-dependencies]
+zip = { version = "9.9", default-features = false }

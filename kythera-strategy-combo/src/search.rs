@@ -346,6 +346,125 @@ pub fn model_signals(rows: &[Row], w: Window) -> Vec<Signal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::tests::{blank, trade};
+    use crate::indicators::H4_MS;
+
+    const TEST: i64 = 1_000 * H4_MS;
+    const WINDOW: Window = Window {
+        train: 10 * H4_MS,
+        test: TEST,
+        end: TEST + 10 * H4_MS,
+    };
+
+    /// `n` rows of their own symbol from the start of the training window.
+    /// Each has a long E1 trade (variant 0) of about `net`.
+    fn rows(n: usize, net: f64) -> Vec<Row> {
+        let (_, blank_row) = blank();
+        (0..n)
+            .map(|i| {
+                let mut r = blank_row.clone();
+                r.time = WINDOW.train + i as i64 * 2 * H4_MS;
+                r.symbol = i;
+                r.long = Flags {
+                    trend: 1,
+                    trigger: 1,
+                    filter: 1,
+                };
+                r.trades[0] = Some(trade(r.time, r.time + H4_MS, net + 0.001 * (i % 2) as f64));
+                r
+            })
+            .collect()
+    }
+
+    /// Adds a long E2 trade (variant 1) with a far better score to every row.
+    fn better(rows: &mut [Row], exit: i64, open_at_end: bool) {
+        for (i, r) in rows.iter_mut().enumerate() {
+            let mut t = trade(r.time, exit, 0.5 + 0.001 * (i % 2) as f64);
+            t.open_at_end = open_at_end;
+            r.trades[1] = Some(t);
+        }
+    }
+
+    fn chosen(rows: &[Row]) -> Option<usize> {
+        select(rows, 100, WINDOW).unwrap()[0][0]
+    }
+
+    #[test]
+    fn a_trade_that_closes_after_the_test_start_is_purged() {
+        let mut r = rows(60, 0.01);
+        better(&mut r, TEST, false);
+        assert_eq!(chosen(&r), Some(1));
+        better(&mut r, TEST + 1, false);
+        assert_eq!(chosen(&r), Some(0));
+        better(&mut r, TEST, true);
+        assert_eq!(chosen(&r), Some(0));
+    }
+
+    #[test]
+    fn a_variant_needs_50_trades_of_the_window_and_a_positive_mean() {
+        assert_eq!(chosen(&rows(50, 0.01)), Some(0));
+        assert_eq!(chosen(&rows(49, 0.01)), None);
+        assert_eq!(chosen(&rows(60, -0.01)), None);
+        // A row before the training window does not count.
+        let mut r = rows(50, 0.01);
+        r[0].time = WINDOW.train - 1;
+        assert_eq!(chosen(&r), None);
+        // One open trade per symbol: every second signal is skipped.
+        let mut r = rows(60, 0.01);
+        for row in &mut r {
+            row.symbol = 0;
+            let t = trade(
+                row.time,
+                row.time + 3 * H4_MS,
+                0.01 + row.time as f64 * 1e-12,
+            );
+            row.trades[0] = Some(t);
+        }
+        assert_eq!(chosen(&r), None);
+    }
+
+    #[test]
+    fn the_score_weighs_the_spread_and_each_state_selects_alone() {
+        // Variant 1 has the larger mean and a much larger spread.
+        let mut r = rows(60, 0.01);
+        for (i, row) in r.iter_mut().enumerate() {
+            let net = if i % 2 == 0 { 1.0 } else { -0.5 };
+            row.trades[1] = Some(trade(row.time, row.time + H4_MS, net));
+        }
+        assert_eq!(chosen(&r), Some(0));
+
+        let mut r = rows(120, 0.01);
+        for row in &mut r[60..] {
+            row.regime[1] = 1;
+            row.trades[1] = row.trades[0].take();
+        }
+        let best = select(&r, 120, WINDOW).unwrap();
+        assert_eq!(best[1], [Some(0), Some(1), None, None, None]);
+        assert_eq!(best[2][1], None);
+    }
+
+    #[test]
+    fn signals_come_from_the_test_window_and_the_state() {
+        let mut r = rows(5, 0.01);
+        let times = [
+            TEST - H4_MS,
+            TEST,
+            TEST + H4_MS,
+            TEST + 2 * H4_MS,
+            WINDOW.end,
+        ];
+        for (row, time) in r.iter_mut().zip(times) {
+            row.time = time;
+            row.volume = 7.0;
+        }
+        r[2].regime[1] = 1;
+        r[3].regime[1] = 2;
+        let states = [Some(0), Some(0), None, None, None];
+        let out = rule_signals(&r, WINDOW, 1, &states);
+        let got: Vec<(usize, usize, f64)> =
+            out.iter().map(|s| (s.row, s.kind, s.priority)).collect();
+        assert_eq!(got, [(1, 0, 7.0), (2, 0, 7.0)]);
+    }
 
     #[test]
     fn variants_cover_every_combination_once() {
