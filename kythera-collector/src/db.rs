@@ -351,31 +351,45 @@ impl Db {
             snapshot.iter().map(|s| opt_ts(s.onboard_date)).collect();
         let delivery: Vec<Option<OffsetDateTime>> =
             snapshot.iter().map(|s| opt_ts(s.delivery_date)).collect();
+        // One statement, so one transaction: when a part fails, nothing
+        // stays, and the next attempt computes the same lists again. The
+        // parts touch different rows (the upsert the snapshot, the mark the
+        // symbols that left it), so they do not see each other's changes.
         self.timed(
             "store the symbol snapshot",
             client.execute(
-                "INSERT INTO v2raw.symbols AS t (symbol, pair, contract_type, status, base_asset,
-                        quote_asset, margin_asset, underlying_type, onboard_date, delivery_date,
-                        is_collected)
-                 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-                        $6::text[], $7::text[], $8::text[], $9::timestamptz[], $10::timestamptz[],
-                        $11::bool[])
-                 ON CONFLICT (symbol) DO UPDATE SET
-                     pair = EXCLUDED.pair,
-                     contract_type = EXCLUDED.contract_type,
-                     status = EXCLUDED.status,
-                     base_asset = EXCLUDED.base_asset,
-                     quote_asset = EXCLUDED.quote_asset,
-                     margin_asset = EXCLUDED.margin_asset,
-                     underlying_type = EXCLUDED.underlying_type,
-                     onboard_date = EXCLUDED.onboard_date,
-                     delivery_date = EXCLUDED.delivery_date,
-                     is_collected = EXCLUDED.is_collected,
-                     last_seen = now(),
-                     delisted_at = CASE
-                         WHEN EXCLUDED.is_collected THEN NULL
-                         WHEN t.is_collected THEN now()
-                         ELSE t.delisted_at END",
+                "WITH snapshot AS (
+                     INSERT INTO v2raw.symbols AS t (symbol, pair, contract_type, status,
+                            base_asset, quote_asset, margin_asset, underlying_type,
+                            onboard_date, delivery_date, is_collected)
+                     SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
+                            $5::text[], $6::text[], $7::text[], $8::text[], $9::timestamptz[],
+                            $10::timestamptz[], $11::bool[])
+                     ON CONFLICT (symbol) DO UPDATE SET
+                         pair = EXCLUDED.pair,
+                         contract_type = EXCLUDED.contract_type,
+                         status = EXCLUDED.status,
+                         base_asset = EXCLUDED.base_asset,
+                         quote_asset = EXCLUDED.quote_asset,
+                         margin_asset = EXCLUDED.margin_asset,
+                         underlying_type = EXCLUDED.underlying_type,
+                         onboard_date = EXCLUDED.onboard_date,
+                         delivery_date = EXCLUDED.delivery_date,
+                         is_collected = EXCLUDED.is_collected,
+                         last_seen = now(),
+                         delisted_at = CASE
+                             WHEN EXCLUDED.is_collected THEN NULL
+                             WHEN t.is_collected THEN now()
+                             ELSE t.delisted_at END
+                 ), removed AS (
+                     UPDATE v2raw.symbols SET is_collected = false, status = 'REMOVED',
+                            delisted_at = coalesce(delisted_at, now())
+                     WHERE symbol <> ALL($1::text[]) AND status <> 'REMOVED'
+                 )
+                 INSERT INTO v2raw.symbol_events (symbol, event)
+                 SELECT s, 'listed' FROM unnest($12::text[]) AS s
+                 UNION ALL
+                 SELECT s, 'delisted' FROM unnest($13::text[]) AS s",
                 &[
                     &symbols,
                     &pairs,
@@ -388,34 +402,12 @@ impl Db {
                     &onboard,
                     &delivery,
                     &collected,
+                    &listed,
+                    &delisted,
                 ],
             ),
         )
         .await?;
-        self.timed(
-            "mark removed symbols",
-            client.execute(
-                "UPDATE v2raw.symbols SET is_collected = false, status = 'REMOVED',
-                        delisted_at = coalesce(delisted_at, now())
-                 WHERE symbol <> ALL($1::text[]) AND status <> 'REMOVED'",
-                &[&symbols],
-            ),
-        )
-        .await?;
-        for (event, list) in [("listed", listed), ("delisted", delisted)] {
-            if list.is_empty() {
-                continue;
-            }
-            self.timed(
-                "store symbol events",
-                client.execute(
-                    "INSERT INTO v2raw.symbol_events (symbol, event)
-                     SELECT s, $2 FROM unnest($1::text[]) AS s",
-                    &[&list, &event],
-                ),
-            )
-            .await?;
-        }
         Ok(())
     }
 

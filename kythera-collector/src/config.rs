@@ -409,6 +409,9 @@ impl Config {
         if rest.funding_per_5min == 0 || rest.funding_per_5min > 500 {
             bail!("rest.funding_per_5min must be 1..=500");
         }
+        if rest.timeout_secs == 0 {
+            bail!("rest.timeout_secs must be > 0");
+        }
         if rest.live_reserve_pct > 90 {
             bail!("rest.live_reserve_pct must be 0..=90");
         }
@@ -512,6 +515,14 @@ mod tests {
         assert!(Config::from_toml("[db]\nstatement_timeout_secs = 0\n").is_err());
         assert!(Config::from_toml("[db]\nconnect_timeout_secs = 0\n").is_err());
         assert!(Config::from_toml("[websocket]\nqueue_send_timeout_ms = 0\n").is_err());
+    }
+
+    /// Oracle: spec-anchored — OCR finding config.rs:418: a zero HTTP
+    /// timeout ends each REST request at once, so the first universe
+    /// refresh fails with an error that does not name the setting.
+    #[test]
+    fn rejects_a_zero_rest_timeout() {
+        assert!(Config::from_toml("[rest]\ntimeout_secs = 0\n").is_err());
     }
 
     /// Oracle: spec-anchored — a typo in a key must not be ignored silently.

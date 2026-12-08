@@ -17,7 +17,7 @@ use crate::config::DbCfg;
 use crate::model::{CandleSource, Interval};
 
 const URL_VAR: &str = "KYTHERA_TEST_DATABASE_URL";
-/// 2026-12-07 13:15:00 UTC, on the 5-minute grid.
+/// 2026-12-07 07:15:00 UTC, on the 5-minute grid.
 const T0: i64 = 1_796_627_700_000;
 
 fn test_url() -> Option<String> {
@@ -208,9 +208,6 @@ async fn migration_creates_the_schema_once() {
     assert_eq!(tables, 11);
 }
 
-/// Oracle: spec-anchored — AK31: a second write attempt makes no duplicate
-/// row; and the SPEC invariants money (exact decimals) and time (UTC
-/// instants). Each of the seven write statements runs against PostgreSQL.
 /// Oracle: spec-anchored — AK13: after a restart the fill continues after
 /// the newest stored candle of each configured interval.
 #[tokio::test]
@@ -253,6 +250,9 @@ async fn candle_heads_are_the_newest_candle_per_series() {
     );
 }
 
+/// Oracle: spec-anchored — AK31: a second write attempt makes no duplicate
+/// row; and the SPEC invariants money (exact decimals) and time (UTC
+/// instants). Each of the seven write statements runs against PostgreSQL.
 #[tokio::test]
 async fn each_table_takes_a_batch_and_a_repeat_makes_no_duplicate() {
     let Some(db) = test_db(&DbCfg::default()).await else {
@@ -618,4 +618,103 @@ fn discard_knows_each_table() {
         assert_eq!(batch.discard(table), rows, "{table}");
     }
     assert!(batch.is_empty());
+}
+
+/// Oracle: spec-anchored — OCR finding db.rs:405: the snapshot, the marks
+/// and the `symbol_events` rows are one change. When a part fails, nothing
+/// may stay, so that the next attempt computes the same `listed` and
+/// `delisted` lists again. Before the fix the symbol row stayed and the
+/// event was lost for good. The test makes the event insert fail with a
+/// CHECK constraint on the test symbols `IT_EVREJECT%`.
+#[tokio::test]
+async fn a_failed_universe_store_leaves_nothing_behind() {
+    let Some(db) = test_db(&DbCfg::default()).await else {
+        return;
+    };
+    let symbol = "IT_EVREJECT_1";
+    let client = db.client().await.expect("client");
+    client
+        .batch_execute(
+            "DO $$ BEGIN
+                 ALTER TABLE v2raw.symbol_events
+                     ADD CONSTRAINT it_evreject CHECK (symbol NOT LIKE 'IT!_EVREJECT%' ESCAPE '!');
+             EXCEPTION WHEN duplicate_object THEN NULL;
+             END $$;",
+        )
+        .await
+        .expect("add the test constraint");
+    // A row of an earlier run of this test would hide the result.
+    client
+        .execute("DELETE FROM v2raw.symbols WHERE symbol = $1", &[&symbol])
+        .await
+        .expect("clean up");
+    let info = SymbolInfo {
+        symbol: symbol.to_owned(),
+        pair: symbol.to_owned(),
+        contract_type: "PERPETUAL".to_owned(),
+        status: "TRADING".to_owned(),
+        base_asset: "IT".to_owned(),
+        quote_asset: "USDT".to_owned(),
+        margin_asset: "USDT".to_owned(),
+        underlying_type: "COIN".to_owned(),
+        onboard_date: T0,
+        delivery_date: 0,
+    };
+    let stored = db
+        .store_universe(&[info], &[true], &[symbol.to_owned()], &[])
+        .await;
+    let error = stored.expect_err("the event insert must fail");
+    let code = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<tokio_postgres::Error>())
+        .and_then(tokio_postgres::Error::code);
+    assert_eq!(
+        code,
+        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+        "{error:#}"
+    );
+    assert_eq!(count(&db, "symbols", symbol).await, 0, "no partial state");
+}
+
+/// Oracle: spec-anchored — AK59: the one statement stores the symbol and its
+/// event, and the mark takes the symbol out again with a second event.
+#[tokio::test]
+async fn a_universe_store_writes_the_symbol_and_its_events() {
+    let Some(db) = test_db(&DbCfg::default()).await else {
+        return;
+    };
+    let symbol = "IT_EVSTORE_1";
+    let client = db.client().await.expect("client");
+    for table in ["symbols", "symbol_events"] {
+        client
+            .execute(
+                &format!("DELETE FROM v2raw.{table} WHERE symbol = $1"),
+                &[&symbol],
+            )
+            .await
+            .expect("clean up");
+    }
+    let info = SymbolInfo {
+        symbol: symbol.to_owned(),
+        pair: symbol.to_owned(),
+        contract_type: "PERPETUAL".to_owned(),
+        status: "TRADING".to_owned(),
+        base_asset: "IT".to_owned(),
+        quote_asset: "USDT".to_owned(),
+        margin_asset: "USDT".to_owned(),
+        underlying_type: "COIN".to_owned(),
+        onboard_date: T0,
+        delivery_date: 0,
+    };
+    let listed = [symbol.to_owned()];
+    db.store_universe(std::slice::from_ref(&info), &[true], &listed, &[])
+        .await
+        .expect("store the listing");
+    assert_eq!(count(&db, "symbols", symbol).await, 1);
+    assert_eq!(count(&db, "symbol_events", symbol).await, 1);
+    db.store_universe(&[info], &[false], &[], &listed)
+        .await
+        .expect("store the delisting");
+    assert_eq!(count(&db, "symbols", symbol).await, 1, "no row is deleted");
+    assert_eq!(count(&db, "symbol_events", symbol).await, 2);
 }
