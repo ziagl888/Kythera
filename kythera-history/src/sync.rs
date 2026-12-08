@@ -258,7 +258,7 @@ pub async fn mirror_keys(files: Vec<(String, PathBuf)>, jobs: usize) -> Result<(
         let (client, permits) = (client.clone(), permits.clone());
         downloads.spawn(async move {
             let _permit = permits.acquire_owned().await;
-            let result = fetch_file(&client, &key, &dir).await;
+            let result = fetch_file(&client, FILE_BASE, &key, &dir).await;
             (key, result)
         });
     }

@@ -227,6 +227,8 @@ mod tests {
                 .map(|i| Bar {
                     open_time: (first + i + 1) * DAY_MS - BAR,
                     open: price(i),
+                    high: price(i),
+                    low: price(i),
                     close: price(i),
                     volume,
                 })
@@ -244,6 +246,8 @@ mod tests {
         let bar = |open_time, close| Bar {
             open_time,
             open: close,
+            high: close,
+            low: close,
             close,
             volume: 2.0,
         };

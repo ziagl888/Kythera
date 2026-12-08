@@ -223,6 +223,8 @@ mod tests {
                 .map(|i| Bar {
                     open_time: FROM + (start + i + 1) * DAY_MS - BAR,
                     open: 1.0,
+                    high: 1.0,
+                    low: 1.0,
                     close: 1.0,
                     volume: volume(i),
                 })

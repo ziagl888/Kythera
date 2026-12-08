@@ -219,6 +219,8 @@ mod tests {
                             Bar {
                                 open_time: t * BAR,
                                 open: price * late,
+                                high: price * late,
+                                low: price * late,
                                 close: price * late,
                                 volume: 100.0 + f64::from(i),
                             }

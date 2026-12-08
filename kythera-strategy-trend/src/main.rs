@@ -616,6 +616,8 @@ mod tests {
                 .map(|i| Bar {
                     open_time: (first + i + 1) * DAY_MS - 900_000,
                     open: price(i),
+                    high: price(i),
+                    low: price(i),
                     close: price(i),
                     volume: 1.0,
                 })

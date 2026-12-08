@@ -671,7 +671,7 @@ mod tests {
                 let noise = if t % 2 == 0 { 0.001 } else { -0.001 };
                 price *= 1.0 + noise + jump;
                 let time = start + t * BAR;
-                writeln!(csv, "{time},{price},0,0,{price},{}", 100 + i).unwrap();
+                writeln!(csv, "{time},{price},{price},{price},{price},{}", 100 + i).unwrap();
             }
             let dir = Dataset::Klines15m
                 .local_dir(root)

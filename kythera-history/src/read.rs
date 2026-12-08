@@ -181,7 +181,8 @@ mod tests {
 
     /// One traded kline row, `i` bars after [`T0`].
     fn kline(i: i64, price: f64) -> String {
-        format!("{},{price},0,0,{},5,0\n", T0 + i * BAR, price + 0.5)
+        let (high, low, close) = (price + 1.0, price - 0.5, price + 0.5);
+        format!("{},{price},{high},{low},{close},5,0\n", T0 + i * BAR)
     }
 
     #[test]
