@@ -7,6 +7,7 @@ members = [
     "kythera-strategy-combo",
     "kythera-strategy-edge",
     "kythera-strategy-skew",
+    "kythera-strategy-trend",
 ]
 
 [workspace.package]
