@@ -797,6 +797,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kythera-strategy-fade"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kythera-backtest",
+ "kythera-history",
+]
+
+[[package]]
 name = "kythera-strategy-skew"
 version = "0.1.0"
 dependencies = [

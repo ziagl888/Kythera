@@ -6,6 +6,7 @@ members = [
     "kythera-history",
     "kythera-strategy-combo",
     "kythera-strategy-edge",
+    "kythera-strategy-fade",
     "kythera-strategy-skew",
     "kythera-strategy-trend",
 ]
