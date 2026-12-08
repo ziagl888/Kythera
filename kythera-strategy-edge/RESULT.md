@@ -62,3 +62,11 @@ Fill hour, exit slippage, delisting penalty and funding gaps were fixed too.
 - In idea B, open positions count in the drawdown without funding and exit cost.
 - The chance test of idea B draws the random symbol from the month of the shifted day.
 - Idea A has no model of order book depth, exchange failure or transfer time.
+- The code excludes more symbols than `PREREGISTRATION.md` lists. These are `DEFIUSDT`, `EURUSDT` and `GBPUSDT`.
+  `DEFIUSDT` is an index contract. `EURUSDT` and `GBPUSDT` are currency pairs.
+  The data root has no candles for `EURUSDT` and `GBPUSDT`. It has candles for `DEFIUSDT`.
+  The effect of `DEFIUSDT` on the results of A and B was not measured.
+- A new position opens only if the capital in use then stays at or below the equity.
+  The pre-registration does not state this rule for idea B. Idea A uses the same check.
+  So a tenth position needs an equity at or above the mean equity at the other nine entries.
+  The rule applies at the entry only. The effect on the results was not measured.

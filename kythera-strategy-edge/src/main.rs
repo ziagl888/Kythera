@@ -106,9 +106,20 @@ fn share_not_above_zero(values: &[f64], block: usize, runs: usize) -> f64 {
 fn report_carry(root: &Path) -> Result<String> {
     let universe = carry_universe(root)?;
     let coins = carry::load(root, &universe)?;
+    evaluate_carry(&coins, &universe)
+}
+
+/// The run with normal costs, the run with doubled costs and their report.
+fn evaluate_carry(coins: &[carry::Coin], universe: &Universe) -> Result<String> {
     let (start, end) = (date_ms(CARRY_START)?, date_ms(END)?);
-    let r = carry::run(&coins, &universe, start, end, 1.0);
-    let stressed = carry::run(&coins, &universe, start, end, 2.0);
+    let r = carry::run(coins, universe, start, end, 1.0);
+    let stressed = carry::run(coins, universe, start, end, 2.0);
+    carry_text(&r, &stressed)
+}
+
+/// The values, the criteria and the verdict of idea A.
+fn carry_text(r: &carry::Run, stressed: &carry::Run) -> Result<String> {
+    let (start, end) = (date_ms(CARRY_START)?, date_ms(END)?);
     // Equity before the first hour of `time`.
     let at = |time: i64| -> f64 {
         let day = usize::try_from((time - start) / DAY_MS).unwrap_or(0);
@@ -188,9 +199,9 @@ fn report_carry(root: &Path) -> Result<String> {
 }
 
 /// Quarters from 2022 on, as day ranges of the table.
-fn quarters(table: &crowding::Table) -> Result<Vec<(usize, usize)>> {
+fn quarters(start: i64) -> Result<Vec<(usize, usize)>> {
     let end = date_ms(END)?;
-    let day = |time: i64| usize::try_from((time - table.start) / DAY_MS);
+    let day = |time: i64| usize::try_from((time - start) / DAY_MS);
     let mut out = Vec::new();
     for q in 0.. {
         let from = month_start(2022, 3 * q)?;
@@ -204,35 +215,56 @@ fn quarters(table: &crowding::Table) -> Result<Vec<(usize, usize)>> {
 
 fn report_crowding(root: &Path) -> Result<String> {
     let table = crowding::build(root, &crowd_universe(root)?, CROWD_START)?;
-    let signals = crowding::signals(&table);
-    let windows = quarters(&table)?;
-    let r = crowding::run(&table, &signals, false);
-    let stressed = crowding::run(&table, &signals, true);
-    let last = |run: &crowding::Run| run.equity.last().map_or(0.0, |e| e - 1.0);
-    let total = last(&r);
+    evaluate_crowding(&table, RUNS)
+}
+
+/// Total return of a run.
+fn last(run: &crowding::Run) -> f64 {
+    run.equity.last().map_or(0.0, |e| e - 1.0)
+}
+
+/// Both runs, the chance test with `runs` repeats and their report.
+fn evaluate_crowding(table: &crowding::Table, runs: usize) -> Result<String> {
+    let signals = crowding::signals(table);
+    let windows = quarters(table.start)?;
+    let r = crowding::run(table, &signals, false);
+    let stressed = crowding::run(table, &signals, true);
+    let p = crowding::chance(table, &windows, &signals, last(&r), runs);
+    crowding_text(table.start, signals.len(), &r, &stressed, p)
+}
+
+/// The values, the criteria and the verdict of idea B.
+fn crowding_text(
+    start: i64,
+    signals: usize,
+    r: &crowding::Run,
+    stressed: &crowding::Run,
+    p: f64,
+) -> Result<String> {
+    let windows = quarters(start)?;
+    let total = last(r);
     let per: Vec<f64> = windows
         .iter()
         .map(|&(from, to)| r.equity[to] / r.equity[from] - 1.0)
         .collect();
     let positive = per.iter().filter(|q| **q > 0.0).count();
-    let year = usize::try_from((date_ms("2026-01-01")? - table.start) / DAY_MS)?;
+    let year = usize::try_from((date_ms("2026-01-01")? - start) / DAY_MS)?;
     let this_year = (1.0 + total) / r.equity[year] - 1.0;
     let worst = drawdown(&r.equity);
-    let double = last(&stressed);
-    let p = crowding::chance(&table, &windows, &signals, total, RUNS);
+    let double = last(stressed);
 
     let mut text = String::from("# Idea B: crowded positions (SIMULATION)\n\n");
     writeln!(
         text,
         "{CROWD_START} to {END}. {} signals, {} trades. Long trades: {}. Short trades: {}.",
-        signals.len(),
+        signals,
         r.trades,
         percent(r.long),
         percent(r.short)
     )?;
     writeln!(text, "\n| Window | Return |\n|---|--:|")?;
     for (&(from, _), q) in windows.iter().zip(&per) {
-        let date = format_date(table.start + from as i64 * DAY_MS);
+        let date = format_date(start + from as i64 * DAY_MS);
         writeln!(text, "| {} | {} |", &date[..7], percent(*q))?;
     }
     text.push_str(&verdict(&[
@@ -395,7 +427,286 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    /// The cells `Value | Holds` of one criterion.
+    fn row(text: &str, name: &str) -> String {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("| {name} |")))
+            .unwrap();
+        line.split('|').nth(3).unwrap().trim().to_owned()
+    }
+
+    fn holds(text: &str, name: &str) -> bool {
+        match row(text, name).as_str() {
+            "yes" => true,
+            "NO" => false,
+            other => panic!("unknown cell {other}"),
+        }
+    }
+
+    fn day_of(start: &str, date: &str) -> usize {
+        usize::try_from((date_ms(date).unwrap() - date_ms(start).unwrap()) / DAY_MS).unwrap()
+    }
+
+    /// Idea A days with the equity multiplied by each factor on its date.
+    fn carry_days(changes: &[(String, f64)]) -> carry::Run {
+        let mut factors = vec![1.0; day_of(CARRY_START, END)];
+        for (date, factor) in changes {
+            factors[day_of(CARRY_START, date)] *= factor;
+        }
+        let mut equity = 1.0;
+        carry::Run {
+            daily: factors
+                .iter()
+                .map(|f| {
+                    equity *= f;
+                    equity
+                })
+                .collect(),
+            ..carry::Run::default()
+        }
+    }
+
+    /// First days of the 80 months of idea A.
+    fn carry_months() -> Vec<String> {
+        (3..83)
+            .map(|m| format_date(month_start(2020, m).unwrap())[..10].to_owned())
+            .collect()
+    }
+
+    fn one(date: &str, factor: f64) -> carry::Run {
+        carry_days(&[(date.to_owned(), factor)])
+    }
+
+    fn carry_of(r: &carry::Run) -> String {
+        carry_text(r, r).unwrap()
+    }
+
+    #[test]
+    fn carry_passes_only_if_every_criterion_holds() {
+        let changes: Vec<_> = carry_months().into_iter().map(|d| (d, 1.01)).collect();
+        let up = carry_days(&changes);
+        let text = carry_of(&up);
+        assert!(text.ends_with("Result: PASSED\n"), "{text}");
+        assert!(!text.contains("| NO |"), "{text}");
+        // Only the doubled cost run loses.
+        let text = carry_text(&up, &one("2021-01-01", 0.99)).unwrap();
+        assert!(!holds(&text, "Doubled costs above 0"));
+        assert_eq!(text.matches("| NO |").count(), 1);
+        assert!(text.ends_with("Result: failed\n"), "{text}");
+    }
+
+    #[test]
+    fn carry_zero_is_not_above_zero() {
+        let flat = carry_of(&carry_days(&[]));
+        assert!(!holds(&flat, "Total above 0"));
+        assert!(!holds(&flat, "2026 above 0"));
+        assert!(!holds(&flat, "Doubled costs above 0"));
+        assert!(!holds(&flat, "Bootstrap below 0.0167"));
+        let late = carry_of(&one("2026-01-01", 1.001));
+        assert!(holds(&late, "Total above 0"));
+        assert!(holds(&late, "2026 above 0"));
+        assert!(holds(&late, "Doubled costs above 0"));
+        // A gain of the day before 2026 does not count for 2026.
+        assert!(!holds(&carry_of(&one("2025-12-31", 1.001)), "2026 above 0"));
+    }
+
+    #[test]
+    fn carry_limits_of_annual_return_drawdown_and_months() {
+        // 2023-01-01 to 2026-12-01 are 1430 days.
+        let years = 1430.0 / 365.25;
+        let annual = |rate: f64| {
+            let text = carry_of(&one("2023-01-01", (1.0f64 + rate).powf(years)));
+            holds(&text, "Annual 2023 to 2026 at least 8 %")
+        };
+        assert!(annual(0.0801));
+        assert!(!annual(0.0799));
+        // A gain before 2023 does not count.
+        let early = carry_of(&one("2022-12-31", 2.0));
+        assert!(!holds(&early, "Annual 2023 to 2026 at least 8 %"));
+
+        let fall = |size: f64| {
+            let text = carry_of(&one("2021-01-01", 1.0 - size));
+            holds(&text, "Drawdown below 10 %")
+        };
+        assert!(fall(0.099));
+        assert!(!fall(0.101));
+
+        // 60 % of 80 months are 48. A flat month is not positive.
+        let months = |n: usize| {
+            let changes: Vec<_> = carry_months()
+                .into_iter()
+                .take(n)
+                .map(|d| (d, 1.001))
+                .collect();
+            let text = carry_of(&carry_days(&changes));
+            assert!(text.contains(&format!("| {n}/80 |")), "{text}");
+            holds(&text, "Positive months at least 60 %")
+        };
+        assert!(months(48));
+        assert!(!months(47));
+    }
+
+    #[test]
+    fn carry_bootstrap_level() {
+        // Some days lose `loss`. A run fails if it draws such days often enough.
+        let check = |bad: &[usize], loss: f64| {
+            let mut equity = 1.0;
+            let daily = (0..day_of(CARRY_START, END))
+                .map(|i| {
+                    equity *= (0.0001f64 - if bad.contains(&i) { loss } else { 0.0 }).exp();
+                    equity
+                })
+                .collect();
+            let text = carry_of(&carry::Run {
+                daily,
+                ..carry::Run::default()
+            });
+            let line = text.lines().find(|l| l.starts_with("| Bootstrap")).unwrap();
+            let value: f64 = line.split('|').nth(2).unwrap().trim().parse().unwrap();
+            (value, holds(&text, "Bootstrap below 0.0167"))
+        };
+        // Just below the level.
+        let (value, pass) = check(&[1000], 0.0702);
+        assert!((0.0150..0.0167).contains(&value), "{value}");
+        assert!(pass);
+        // Just above the level.
+        let (value, pass) = check(&[300, 900, 1500, 2100], 0.0285);
+        assert!((0.0168..0.025).contains(&value), "{value}");
+        assert!(!pass);
+    }
+
+    /// Idea B equity of `days + 1` values with a factor on single days.
+    fn crowd_run(changes: &[(&str, f64)], trades: usize) -> crowding::Run {
+        let mut factors = vec![1.0; day_of(CROWD_START, END) + 1];
+        for &(date, factor) in changes {
+            factors[day_of(CROWD_START, date)] *= factor;
+        }
+        let mut equity = 1.0;
+        crowding::Run {
+            equity: factors
+                .iter()
+                .map(|f| {
+                    equity *= f;
+                    equity
+                })
+                .collect(),
+            trades,
+            ..crowding::Run::default()
+        }
+    }
+
+    fn crowd_of(r: &crowding::Run, p: f64) -> String {
+        crowding_text(date_ms(CROWD_START).unwrap(), 7, r, r, p).unwrap()
+    }
+
+    /// A gain in the first `n` of the 20 quarters.
+    fn quarter_gains(n: i64, trades: usize) -> crowding::Run {
+        // The second day: the equity of the first day is the base of a quarter.
+        let dates: Vec<String> = (0..n)
+            .map(|q| format_date(month_start(2022, 3 * q).unwrap() + DAY_MS)[..10].to_owned())
+            .collect();
+        let changes: Vec<(&str, f64)> = dates.iter().map(|d| (d.as_str(), 1.01)).collect();
+        crowd_run(&changes, trades)
+    }
+
+    #[test]
+    fn crowding_passes_only_if_every_criterion_holds() {
+        let all = quarter_gains(20, 100);
+        let text = crowd_of(&all, 0.0166);
+        assert!(text.ends_with("Result: PASSED\n"), "{text}");
+        assert!(!text.contains("| NO |"), "{text}");
+        let text = crowd_of(&all, 0.0167);
+        assert!(!holds(&text, "Chance test below 0.0167"));
+        assert_eq!(text.matches("| NO |").count(), 1);
+        assert!(text.ends_with("Result: failed\n"), "{text}");
+        let few = crowd_of(&quarter_gains(20, 99), 0.0166);
+        assert!(!holds(&few, "At least 100 trades"));
+        let start = date_ms(CROWD_START).unwrap();
+        let loss = crowd_run(&[("2023-01-01", 0.99)], 100);
+        let text = crowding_text(start, 7, &all, &loss, 0.0166).unwrap();
+        assert!(!holds(&text, "Doubled costs above 0"));
+        assert_eq!(text.matches("| NO |").count(), 1);
+    }
+
+    #[test]
+    fn crowding_limits_of_windows_drawdown_and_this_year() {
+        let thirteen = crowd_of(&quarter_gains(13, 100), 0.01);
+        assert!(thirteen.contains("| 13/20 |"), "{thirteen}");
+        assert!(holds(&thirteen, "Positive windows at least 13"));
+        let twelve = crowd_of(&quarter_gains(12, 100), 0.01);
+        assert!(twelve.contains("| 12/20 |"), "{twelve}");
+        assert!(!holds(&twelve, "Positive windows at least 13"));
+
+        let fall = |size: f64| {
+            let text = crowd_of(&crowd_run(&[("2023-01-01", 1.0 - size)], 100), 0.01);
+            holds(&text, "Drawdown below 25 %")
+        };
+        assert!(fall(0.249));
+        assert!(!fall(0.251));
+
+        let flat = crowd_of(&crowd_run(&[], 100), 0.01);
+        assert!(!holds(&flat, "Total above 0"));
+        assert!(!holds(&flat, "2026 above 0"));
+        assert!(!holds(&flat, "Doubled costs above 0"));
+        // The equity at the start of 2026-01-01 is the base of the year.
+        let early = crowd_of(&crowd_run(&[("2026-01-01", 1.01)], 100), 0.01);
+        assert!(!holds(&early, "2026 above 0"));
+        let late = crowd_of(&crowd_run(&[("2026-01-02", 1.01)], 100), 0.01);
+        assert!(holds(&late, "2026 above 0"));
+        assert!(holds(&late, "Total above 0"));
+    }
+
+    #[test]
+    fn carry_runs_from_the_coins_to_the_verdict() {
+        let (start, end) = (date_ms(CARRY_START).unwrap(), date_ms(END).unwrap());
+        let from = start - 10 * DAY_MS;
+        let hours = usize::try_from((end - from) / data::HOUR).unwrap();
+        let bars: Vec<kythera_backtest::Bar> = (0..hours)
+            .map(|i| kythera_backtest::Bar {
+                open_time: from + i as i64 * data::HOUR,
+                open: 100.0,
+                high: 100.0,
+                low: 100.0,
+                close: 100.0,
+                volume: 1e12,
+            })
+            .collect();
+        let coin = carry::Coin {
+            symbol: "AUSDT".into(),
+            perp: bars.clone(),
+            spot: bars,
+            funding: (0..hours / 8)
+                .map(|i| kythera_backtest::Funding {
+                    time: from + i as i64 * 8 * data::HOUR,
+                    rate: 0.001,
+                })
+                .collect(),
+        };
+        let universe = Universe {
+            months: vec![from],
+            members: vec![vec!["AUSDT".into()]],
+        };
+        let coins = [coin];
+        let text = evaluate_carry(&coins, &universe).unwrap();
+        let total = |multiplier: f64| {
+            let r = carry::run(&coins, &universe, start, end, multiplier);
+            percent(r.daily.last().unwrap() - 1.0)
+        };
+        assert!(
+            text.contains(&format!("| Total above 0 | {} |", total(1.0))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("| Doubled costs above 0 | {} |", total(2.0))),
+            "{text}"
+        );
+        assert!(text.contains("Result: "), "{text}");
+    }
 
     #[test]
     fn a_steady_rise_never_ends_below_zero() {
