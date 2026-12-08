@@ -14,6 +14,8 @@
 //!   `queue_send_timeout_ms`. After that the message is dropped and counted
 //!   (`rows_lost`, `ws_queue_full`) and the connection reconnects, so the
 //!   outage is in `stream_gaps`.
+//! - After a lost trade connection, the ids that the outage left out go to
+//!   the reload (`trades`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -34,11 +36,13 @@ use crate::binance::parse::{
 };
 use crate::candles::{Observation, SharedHeads};
 use crate::config::{WhaleCfg, WsCfg};
-use crate::model::{CandleRow, GapRow, Interval, Row, WhaleRow, now_ms};
+use crate::model::{CandleRow, GapRow, Interval, Row, now_ms};
 use crate::stats::{self, Stats};
+use crate::trades::{Hole, TradeCursor, log_not_loaded, whale_row};
 use crate::universe::Universe;
 
 pub const LIQUIDATION_STREAM: &str = "!forceOrder@arr";
+const AGG_TRADE_SUFFIX: &str = "@aggTrade";
 /// A connection that lived this long resets the backoff counter.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,7 +83,7 @@ pub fn kline_stream(symbol: &str, iv: Interval) -> String {
 }
 
 pub fn agg_trade_stream(symbol: &str) -> String {
-    format!("{}@aggTrade", symbol.to_lowercase())
+    format!("{}{AGG_TRADE_SUFFIX}", symbol.to_lowercase())
 }
 
 /// Backoff before reconnect attempt `attempt` (1-based): exponential from
@@ -221,6 +225,8 @@ pub struct WsContext {
     pub whales: WhaleCfg,
     pub heads: SharedHeads,
     pub rows: mpsc::Sender<Row>,
+    /// Missing trade ids for the reload.
+    pub holes: mpsc::Sender<Hole>,
     pub universe: watch::Receiver<Arc<Universe>>,
     pub stats: Arc<Stats>,
 }
@@ -242,7 +248,7 @@ impl WsContext {
     }
 
     /// Handles one text message.
-    async fn handle(&self, kind: StreamKind, text: &str) -> Handled {
+    async fn handle(&self, kind: StreamKind, text: &str, trades: &mut TradeCursor) -> Handled {
         stats::add(&self.stats.ws_bytes, text.len() as u64);
         if text.len() < 256
             && let Some(reply) = parse_control_reply(text)
@@ -266,7 +272,7 @@ impl WsContext {
             }
             StreamKind::AggTrade => {
                 stats::add(&self.stats.ws_msgs_agg_trade, 1);
-                self.whale_row(text)
+                return self.agg_trade(text, trades).await;
             }
             StreamKind::Liquidation => {
                 stats::add(&self.stats.ws_msgs_liquidation, 1);
@@ -276,12 +282,37 @@ impl WsContext {
         match row {
             Ok(Some(row)) => self.enqueue(row).await,
             Ok(None) => Handled::Done,
-            Err(e) => {
-                stats::add(&self.stats.parse_errors, 1);
-                tracing::debug!(kind = kind.as_str(), error = %format!("{e:#}"), "websocket: message not parsed");
-                Handled::Done
-            }
+            Err(e) => self.not_parsed(kind, &e),
         }
+    }
+
+    fn not_parsed(&self, kind: StreamKind, e: &anyhow::Error) -> Handled {
+        stats::add(&self.stats.parse_errors, 1);
+        tracing::debug!(kind = kind.as_str(), error = %format!("{e:#}"), "websocket: message not parsed");
+        Handled::Done
+    }
+
+    /// Stores a whale trade and moves the cursor. A dropped trade does not
+    /// move it, so the reload gets it after the reconnect.
+    async fn agg_trade(&self, text: &str, trades: &mut TradeCursor) -> Handled {
+        let parsed = parse_ws_agg_trade(text)
+            .and_then(|trade| Ok((whale_row(&self.whales, &trade)?, trade)));
+        let (row, trade) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return self.not_parsed(StreamKind::AggTrade, &e),
+        };
+        let handled = match row {
+            Some(row) => self.enqueue(Row::Whale(row)).await,
+            None => Handled::Done,
+        };
+        if handled == Handled::Done
+            && let Some(hole) = trades.observe(trade.symbol, trade.agg_id)
+            && let Err(e) = self.holes.try_send(hole)
+        {
+            stats::add(&self.stats.whale_backfill_failed, 1);
+            log_not_loaded(&e.into_inner(), "reload queue not available");
+        }
+        handled
     }
 
     /// Puts one row into the queue. The wait has a limit: while it lasts
@@ -335,30 +366,6 @@ impl WsContext {
         Ok((seen == Observation::Extends).then_some(Row::Candle(candle)))
     }
 
-    fn whale_row(&self, text: &str) -> anyhow::Result<Option<Row>> {
-        let trade = parse_ws_agg_trade(text)?;
-        let threshold = self.whales.threshold_for(trade.symbol);
-        let Some(notional) = trade.notional() else {
-            anyhow::bail!("aggTrade notional overflow");
-        };
-        if notional < threshold {
-            return Ok(None);
-        }
-        Ok(Some(Row::Whale(WhaleRow {
-            symbol: trade.symbol.to_owned(),
-            trade_ms: trade.trade_ms,
-            event_ms: trade.event_ms,
-            agg_id: trade.agg_id,
-            price: trade.price,
-            qty: trade.qty,
-            notional_usdt: notional,
-            taker_side: trade.taker_side(),
-            first_trade_id: trade.first_trade_id,
-            last_trade_id: trade.last_trade_id,
-            threshold_usdt: threshold,
-        })))
-    }
-
     fn liquidation_row(&self, text: &str) -> anyhow::Result<Option<Row>> {
         let liq = parse_ws_force_order(text)?;
         // The stream carries all contracts of the exchange. Only symbols of
@@ -396,6 +403,9 @@ struct Conn {
     streams: BTreeSet<String>,
     cmd_rx: mpsc::Receiver<ConnCmd>,
     cancel: CancellationToken,
+    /// Lives longer than one session: the reload needs the ids from before
+    /// the outage.
+    trades: TradeCursor,
 }
 
 impl Conn {
@@ -413,15 +423,27 @@ impl Conn {
         match cmd {
             Some(ConnCmd::Subscribe(list)) => {
                 self.streams.extend(list.iter().cloned());
+                // A trade that was in flight at the unsubscribe can have
+                // brought the old id back.
+                self.forget_trades(&list);
                 Some(("SUBSCRIBE", list))
             }
             Some(ConnCmd::Unsubscribe(list)) => {
                 for s in &list {
                     self.streams.remove(s);
                 }
+                self.forget_trades(&list);
                 Some(("UNSUBSCRIBE", list))
             }
             Some(ConnCmd::Close) | None => None,
+        }
+    }
+
+    fn forget_trades(&mut self, streams: &[String]) {
+        for stream in streams {
+            if let Some(symbol) = stream.strip_suffix(AGG_TRADE_SUFFIX) {
+                self.trades.forget(&symbol.to_uppercase());
+            }
         }
     }
 
@@ -490,6 +512,7 @@ impl Conn {
                 attempt = 0;
             }
             attempt += 1;
+            self.trades.mark_lost();
             stats::add(&self.ctx.stats.ws_reconnects, 1);
             // The first failure starts the outage. Later failed attempts
             // keep its start time.
@@ -650,7 +673,7 @@ impl Conn {
                         last_frame = Instant::now();
                         last_data = last_frame;
                         last_msg_ms = Some(now_ms());
-                        match ctx.handle(self.kind, text.as_str()).await {
+                        match ctx.handle(self.kind, text.as_str(), &mut self.trades).await {
                             Handled::Done => {}
                             Handled::QueueClosed => break SessionEnd::Finished,
                             Handled::QueueFull => {
@@ -770,6 +793,7 @@ impl WsManager {
                     streams: streams.into_iter().collect(),
                     cmd_rx,
                     cancel: cancel.clone(),
+                    trades: TradeCursor::default(),
                 };
                 tasks.spawn(task.run());
                 return;

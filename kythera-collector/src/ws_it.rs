@@ -28,6 +28,7 @@ struct Harness {
     /// The connection task ends when its command queue closes.
     _cmd: mpsc::Sender<ConnCmd>,
     _universe: watch::Sender<Arc<Universe>>,
+    holes: mpsc::Receiver<Hole>,
 }
 
 /// Starts one connection task that talks to a local listener.
@@ -44,7 +45,9 @@ async fn start(queue_rows: usize, tune: impl FnOnce(&mut WsCfg)) -> Harness {
     let (rows_tx, rows) = mpsc::channel(queue_rows);
     let (universe_tx, universe) = watch::channel(Arc::new(Universe::default()));
     let stats = Arc::new(Stats::default());
+    let (holes_tx, holes) = mpsc::channel(4);
     let ctx = Arc::new(WsContext {
+        holes: holes_tx,
         cfg,
         ws_url: format!("ws://127.0.0.1:{port}"),
         liq_idle_timeout_secs: 100,
@@ -68,8 +71,10 @@ async fn start(queue_rows: usize, tune: impl FnOnce(&mut WsCfg)) -> Harness {
         streams: BTreeSet::from([STREAM.to_owned()]),
         cmd_rx,
         cancel: cancel.clone(),
+        trades: TradeCursor::default(),
     };
     Harness {
+        holes,
         listener,
         rows,
         stats,
@@ -251,7 +256,10 @@ async fn a_candle_dropped_on_a_full_queue_does_not_move_the_head() {
     let (_universe_tx, universe) = watch::channel(Arc::new(Universe::default()));
     let mut heads = HeadTracker::default();
     heads.advance("BTCUSDT", iv, open_ms - 300_000);
+    let (holes, _holes_rx) = mpsc::channel(1);
+    let mut trades = TradeCursor::default();
     let ctx = WsContext {
+        holes,
         cfg: WsCfg {
             queue_send_timeout_ms: 50,
             ..WsCfg::default()
@@ -276,12 +284,16 @@ async fn a_candle_dropped_on_a_full_queue_does_not_move_the_head() {
     });
     ctx.rows.try_send(filler).expect("fill the queue");
 
-    let handled = ctx.handle(StreamKind::Kline, KLINE.trim()).await;
+    let handled = ctx
+        .handle(StreamKind::Kline, KLINE.trim(), &mut trades)
+        .await;
     assert_eq!(handled, Handled::QueueFull);
     assert_eq!(head(&ctx), Some(open_ms - 300_000));
 
     expect_gap(next_row(&mut rows).await);
-    let handled = ctx.handle(StreamKind::Kline, KLINE.trim()).await;
+    let handled = ctx
+        .handle(StreamKind::Kline, KLINE.trim(), &mut trades)
+        .await;
     assert_eq!(handled, Handled::Done);
     assert!(matches!(next_row(&mut rows).await, Row::Candle(_)));
     assert_eq!(head(&ctx), Some(open_ms));
@@ -347,4 +359,81 @@ fn jitter_values_differ_and_stay_in_range() {
         "only {} distinct values",
         distinct.len()
     );
+}
+
+/// Oracle: spec-anchored — SPEC T-183 AK1: the fixture trade has the id
+/// 5 933 014. The connection drops, the next trade has the id 5 933 018, so
+/// the ids 5 933 015 to 5 933 017 go to the reload.
+#[tokio::test]
+async fn the_trades_of_an_outage_are_requested() {
+    let mut h = start(16, |_| {}).await;
+    let mut first = accept_subscribed(&h.listener).await;
+    first
+        .send(Message::Text(AGG_TRADE.trim().into()))
+        .await
+        .expect("send");
+    assert!(matches!(next_row(&mut h.rows).await, Row::Whale(_)));
+    drop(first);
+
+    let mut second = accept_subscribed(&h.listener).await;
+    let later = AGG_TRADE.trim().replace("5933014", "5933018");
+    second
+        .send(Message::Text(later.into()))
+        .await
+        .expect("send");
+    let hole = tokio::time::timeout(WAIT, h.holes.recv())
+        .await
+        .expect("a range must arrive")
+        .expect("open queue");
+    let expected = Hole {
+        symbol: "BTCUSDT".to_owned(),
+        first_id: 5_933_015,
+        last_id: 5_933_017,
+    };
+    assert_eq!(hole, expected);
+    stop(&h.cancel, h.task).await;
+}
+
+/// Oracle: spec-anchored — SPEC T-183 AK1: a trade that a full queue drops is
+/// not handled, so the reload range must still hold its id (5 933 016).
+#[tokio::test]
+async fn a_dropped_trade_stays_inside_the_reload_range() {
+    let (rows_tx, mut rows) = mpsc::channel(1);
+    let (holes_tx, mut holes) = mpsc::channel(1);
+    let (_universe_tx, universe) = watch::channel(Arc::new(Universe::default()));
+    let ctx = WsContext {
+        cfg: WsCfg {
+            queue_send_timeout_ms: 50,
+            ..WsCfg::default()
+        },
+        ws_url: String::new(),
+        liq_idle_timeout_secs: 100,
+        whales: WhaleCfg {
+            enabled: true,
+            default_threshold_usdt: Decimal::ONE,
+            thresholds: BTreeMap::new(),
+        },
+        heads: Arc::new(Mutex::new(HeadTracker::default())),
+        rows: rows_tx,
+        holes: holes_tx,
+        universe,
+        stats: Arc::new(Stats::default()),
+    };
+    let mut trades = TradeCursor::default();
+    let trade = |id: &str| AGG_TRADE.trim().replace("5933014", id);
+    let first = ctx
+        .handle(StreamKind::AggTrade, &trade("5933014"), &mut trades)
+        .await;
+    assert_eq!(first, Handled::Done);
+    // The queue still holds the first row.
+    let dropped = ctx
+        .handle(StreamKind::AggTrade, &trade("5933016"), &mut trades)
+        .await;
+    assert_eq!(dropped, Handled::QueueFull);
+    trades.mark_lost();
+    next_row(&mut rows).await;
+    ctx.handle(StreamKind::AggTrade, &trade("5933018"), &mut trades)
+        .await;
+    let hole = holes.try_recv().expect("a range");
+    assert_eq!((hole.first_id, hole.last_id), (5_933_015, 5_933_017));
 }
