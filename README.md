@@ -299,6 +299,7 @@ It had 0 reconnects and ended with exit code 0. The Python collectors logged no 
 - **Open interest exists for 30 days only.** Binance keeps the history of `openInterestHist` for 30 days. A longer outage loses data permanently.
 - **Liquidations have no reload.** Data from the time of an outage is not there. `stream_gaps` gives each outage with its start and end.
 - **Whale trades have a reload only after a reconnect.** Trades from a process stop are not there. A symbol without a trade before the outage has no reload.
+- **A reload can take some minutes.** Each symbol with missing ids costs at least the weight 20. A process stop in that time leaves the open ranges. The log gives their ids.
 - **The REST budget applies per IP address.** The collector reads the counter of Binance from each answer. When other programs use the budget, it loads candles more slowly.
 - **A permanent database error stops the collector.** The writer drops the rows of the rejected table and counts them in `rows_lost`. Then the process ends with exit code 1.
 - **HTTP 403 pauses all REST requests.** 403 means the firewall limit of Binance. The pause lasts 300 s, or `Retry-After` with 60 s at least.
