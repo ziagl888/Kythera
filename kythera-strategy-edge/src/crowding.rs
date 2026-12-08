@@ -440,6 +440,223 @@ mod tests {
         assert_eq!(signal(&r, &paid(-0.0001), 40 * DAY_MS), None);
     }
 
+    const ENTRY: f64 = 100.0;
+    const COST: f64 = 0.001;
+
+    /// A trade that ends at the start of `exit_day`.
+    fn trade(exit_day: i64, net: f64, doubled: f64) -> Option<(Trade, f64)> {
+        let trade = Trade {
+            entry_time: 0,
+            exit_time: exit_day * DAY_MS,
+            entry_price: ENTRY,
+            entry_cost: COST,
+            net,
+            open_at_end: false,
+        };
+        Some((trade, doubled))
+    }
+
+    fn candidate(symbol: usize, long: Option<(Trade, f64)>) -> Candidate {
+        Candidate {
+            symbol,
+            signal: None,
+            trades: [long, long],
+        }
+    }
+
+    /// Flat closes for `symbols` symbols.
+    fn table(days: Vec<Vec<Candidate>>, symbols: usize) -> Table {
+        let closes = vec![vec![ENTRY; days.len() + 1]; symbols];
+        Table {
+            start: 0,
+            days,
+            closes,
+            without_data: 0,
+        }
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    #[test]
+    fn a_position_is_marked_and_then_realized_per_side() {
+        let mut t = table(
+            vec![
+                vec![
+                    candidate(0, trade(2, 0.2, 0.1)),
+                    candidate(1, trade(3, -0.05, -0.06)),
+                ],
+                vec![],
+                vec![],
+            ],
+            2,
+        );
+        t.closes[0] = vec![ENTRY, 110.0, 120.0, 120.0];
+        t.closes[1] = vec![ENTRY, 90.0, 90.0, 95.0];
+        let signals = [(0, 0, Side::Long), (0, 1, Side::Short)];
+        for (stressed, cost, long, short) in
+            [(false, COST, 0.2, -0.05), (true, 2.0 * COST, 0.1, -0.06)]
+        {
+            let r = run(&t, &signals, stressed);
+            assert_eq!(r.trades, 2);
+            assert!(near(r.equity[0], 1.0));
+            // Day 1: both rise by 10 % in their direction, less the entry cost.
+            assert!(near(r.equity[1], 1.0 + 2.0 * 0.1 * (0.1 - cost)));
+            assert!(near(r.equity[2], 1.0 + 0.1 * long + 0.1 * (0.1 - cost)));
+            assert!(near(r.equity[3], 1.0 + 0.1 * long + 0.1 * short));
+            assert!(near(r.long, 0.1 * long));
+            assert!(near(r.short, 0.1 * short));
+        }
+    }
+
+    #[test]
+    fn a_trade_that_is_open_at_the_end_stays_marked() {
+        let mut open = trade(1, 0.5, 0.5);
+        if let Some((t, _)) = open.as_mut() {
+            t.open_at_end = true;
+        }
+        let t = table(vec![vec![candidate(0, open)], vec![]], 1);
+        let r = run(&t, &[(0, 0, Side::Long)], false);
+        assert!(near(r.equity[2], 1.0 - 0.1 * COST));
+        assert!(near(r.long, 0.0));
+    }
+
+    #[test]
+    fn places_symbols_and_missing_trades_limit_the_entries() {
+        let mut first: Vec<Candidate> = (0..12).map(|s| candidate(s, trade(2, 0.0, 0.0))).collect();
+        first.push(candidate(12, None));
+        let days = vec![
+            first,
+            vec![candidate(11, trade(3, 0.0, 0.0))],
+            vec![
+                candidate(0, trade(4, 0.0, 0.0)),
+                candidate(0, trade(4, 0.0, 0.0)),
+            ],
+        ];
+        let t = table(days, 13);
+        // No trade for symbol 12, so it takes no place.
+        let mut signals = vec![(0, 12, Side::Long)];
+        signals.extend((0..12).map(|k| (0, k, Side::Long)));
+        assert_eq!(run(&t, &signals, false).trades, PLACES);
+        // Day 1 is full. On day 2 the places are free, one per symbol.
+        signals.extend([(1, 0, Side::Long), (2, 0, Side::Long), (2, 1, Side::Long)]);
+        assert_eq!(run(&t, &signals, false).trades, PLACES + 1);
+    }
+
+    #[test]
+    fn open_positions_do_not_exceed_the_equity() {
+        let first: Vec<Candidate> = (0..9).map(|s| candidate(s, trade(3, 0.0, 0.0))).collect();
+        let days = vec![first, vec![candidate(9, trade(3, 0.0, 0.0))], vec![]];
+        let mut t = table(days, 10);
+        let mut signals: Vec<Signal> = (0..9).map(|k| (0, k, Side::Long)).collect();
+        signals.push((1, 0, Side::Long));
+        // A small gain pays the entry costs, so the tenth position fits.
+        for closes in &mut t.closes {
+            closes[1] = 101.0;
+        }
+        assert_eq!(run(&t, &signals, false).trades, 10);
+        // A loss of 20 % on 9 positions leaves too little for a tenth one.
+        for closes in &mut t.closes {
+            closes[1] = 80.0;
+        }
+        assert_eq!(run(&t, &signals, false).trades, 9);
+    }
+
+    #[test]
+    fn shuffled_signals_keep_the_window_the_side_and_the_gaps() {
+        let days = (0..20)
+            .map(|d| {
+                if d < 10 {
+                    (0..3).map(|s| candidate(s, None)).collect()
+                } else {
+                    vec![candidate(0, None)]
+                }
+            })
+            .collect();
+        let t = table(days, 3);
+        let windows = [(0, 10), (10, 20)];
+        let signals = [(1, 0, Side::Long), (4, 0, Side::Short), (15, 0, Side::Long)];
+        let mut offsets = std::collections::BTreeSet::new();
+        let mut places = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let moved = shuffled(&t, &windows, &signals, &mut Random(seed));
+            assert_eq!(moved.len(), 3);
+            assert!(moved.is_sorted_by_key(|s| (s.0, s.1)));
+            let first: Vec<&Signal> = moved.iter().filter(|s| s.0 < 10).collect();
+            assert_eq!(first.len(), 2);
+            let short = first.iter().find(|s| s.2 == Side::Short).unwrap();
+            let long = first.iter().find(|s| s.2 == Side::Long).unwrap();
+            // One common offset keeps the gap of 3 days inside the window.
+            assert_eq!((short.0 + 10 - long.0) % 10, 3);
+            assert!(moved[2].0 >= 10 && moved[2].1 == 0 && moved[2].2 == Side::Long);
+            offsets.insert(long.0);
+            places.insert(long.1);
+        }
+        assert_eq!(offsets.len(), 10);
+        assert_eq!(places.len(), 3);
+    }
+
+    #[test]
+    fn the_chance_test_counts_runs_at_or_above_the_real_total() {
+        // Only the trade of day 0 earns. A shuffled signal hits it 1 time in 4.
+        let days = (0..4)
+            .map(|d| {
+                let net = if d == 0 { 0.5 } else { 0.0 };
+                vec![candidate(0, trade(d + 1, net, net))]
+            })
+            .collect();
+        let t = table(days, 1);
+        let windows = [(0, 4)];
+        let signals = [(0, 0, Side::Long)];
+        let real = run(&t, &signals, false).equity.last().unwrap() - 1.0;
+        assert!(near(real, 0.05));
+        let p = chance(&t, &windows, &signals, real, 400);
+        assert!((0.18..0.32).contains(&p), "{p}");
+        assert!(near(chance(&t, &windows, &signals, -1.0, 401), 1.0));
+        assert!(near(chance(&t, &windows, &signals, 1.0, 400), 1.0 / 401.0));
+    }
+
+    #[test]
+    fn crowding_runs_from_the_table_to_the_verdict() {
+        let start = kythera_history::time_util::date_ms("2022-01-01").unwrap();
+        let count = 1795;
+        let days = (0..count)
+            .map(|d: i64| {
+                let mut c = candidate(0, trade(0, 0.02, -0.01));
+                if let Some((t, _)) = c.trades[0].as_mut() {
+                    t.exit_time = start + (d + 1) * DAY_MS;
+                }
+                c.trades[1] = c.trades[0];
+                c.signal = (d % 10 == 0).then_some(Side::Long);
+                vec![c]
+            })
+            .collect();
+        let mut t = table(days, 1);
+        t.start = start;
+        let text = crate::evaluate_crowding(&t, 20).unwrap();
+        assert!(text.contains("180 signals, 180 trades."), "{text}");
+        assert!(
+            text.contains("| At least 100 trades | 180 | yes |"),
+            "{text}"
+        );
+        // The doubled cost run uses the doubled results.
+        assert!(
+            text.contains("| Doubled costs above 0 | -16.5 % | NO |"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| Positive windows at least 13 | 20/20 | yes |"),
+            "{text}"
+        );
+        // Every shuffled run has the same total, so chance explains it all.
+        assert!(
+            text.contains("| Chance test below 0.0167 | 1.0000 | NO |"),
+            "{text}"
+        );
+        assert!(text.ends_with("Result: failed\n"), "{text}");
+    }
+
     #[test]
     fn a_row_inside_the_last_five_minutes_is_not_used() {
         let late = [Metric {
