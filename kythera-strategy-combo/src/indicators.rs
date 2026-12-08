@@ -199,6 +199,35 @@ fn funding_at(funding: &[Funding], time: i64) -> (f64, f64) {
     (last, funding[start..end].iter().map(|f| f.rate).sum())
 }
 
+/// Per bar: is there a liquidity sweep for a long (0) or a short (1) in this
+/// bar or in one of the two bars before? See `PREREGISTRATION_SWEEP.md`.
+pub fn sweeps(bars: &[H4]) -> Vec<[bool; 2]> {
+    let (mut old_low, mut old_high) = (None, None);
+    let mut last: [Option<usize>; 2] = [None, None];
+    let mut out = Vec::with_capacity(bars.len());
+    for (i, bar) in bars.iter().enumerate() {
+        // The newest pivot that the bars before `i` completed.
+        if i >= 11 {
+            let p = i - 6;
+            let around = &bars[p - 5..i];
+            if around.iter().all(|b| b.low >= bars[p].low) {
+                old_low = Some(bars[p].low);
+            }
+            if around.iter().all(|b| b.high <= bars[p].high) {
+                old_high = Some(bars[p].high);
+            }
+        }
+        if old_low.is_some_and(|l| bar.low < l && bar.close > l) {
+            last[0] = Some(i);
+        }
+        if old_high.is_some_and(|h| bar.high > h && bar.close < h) {
+            last[1] = Some(i);
+        }
+        out.push(last.map(|k| k.is_some_and(|k| i - k <= 2)));
+    }
+    out
+}
+
 /// All usable bars of one symbol, from index [`WARMUP`] on.
 pub fn points(bars: &[H4], funding: &[Funding]) -> Vec<Point> {
     let n = bars.len();
@@ -452,6 +481,55 @@ mod tests {
             assert_eq!(a.features, b.features);
             assert_eq!((a.long, a.short), (b.long, b.short));
         }
+    }
+
+    fn flat(n: usize) -> Vec<H4> {
+        (0..n)
+            .map(|i| H4 {
+                close_time: (i as i64 + 1) * H4_MS,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sweep_is_valid_for_three_bars() {
+        let mut b = flat(40);
+        // Pivot low at 10, high at 11; complete after bar 16.
+        b[10].low = 95.0;
+        b[11].high = 105.0;
+        b[20].low = 94.0;
+        b[30].high = 106.0;
+        let s = sweeps(&b);
+        let long: Vec<usize> = (0..40).filter(|&i| s[i][0]).collect();
+        assert_eq!(long, [20, 21, 22]);
+        assert!(s[30][1] && s[32][1] && !s[33][1] && !s[29][1]);
+    }
+
+    #[test]
+    fn a_close_below_the_old_low_is_no_sweep() {
+        let mut b = flat(30);
+        b[10].low = 95.0;
+        b[20].low = 93.0;
+        b[20].close = 94.0;
+        assert!(sweeps(&b).iter().all(|s| !s[0]));
+    }
+
+    #[test]
+    fn the_first_sweep_is_six_bars_after_the_pivot() {
+        let mut b = flat(30);
+        b[10].low = 95.0;
+        b[16].low = 94.0;
+        assert!(sweeps(&b)[16][0]);
+    }
+
+    #[test]
+    fn no_sweep_flag_looks_ahead() {
+        let all = bars(600);
+        assert_eq!(sweeps(&all[..450]), sweeps(&all)[..450]);
     }
 
     #[test]
